@@ -12,6 +12,7 @@ const { normalizePhone, isValidPhone, normalizeUsername, isValidUsername, cleanT
 const { assertUsername, assertPhone, assertPassword, isUsernameTaken } = require('../utils/identity');
 const { releaseOrdersOfPartner } = require('../services/orderService');
 const CartItem = require('../models/CartItem');
+const referrals = require('../services/referralService');
 
 // A real bcrypt hash used to keep the response time of "unknown user" equal to "wrong password".
 const DUMMY_HASH = bcrypt.hashSync('timing-equalizer-not-a-password', 10);
@@ -140,6 +141,8 @@ exports.registerFarmer = async (req, res) => {
   const password = assertPassword(body.password, body.confirmPassword);
   const name = cleanText(body.name, 100);
   if (!name) throw new AppError(400, 'NAME_REQUIRED');
+  // Optional referral code of the farmer who invited them (checked before the account is made).
+  const referredBy = await referrals.findReferrer(body.referralCode);
 
   const farmer = await Farmer.create({
     owner_id: `farmer_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -160,6 +163,8 @@ exports.registerFarmer = async (req, res) => {
   });
 
   await audit(req, { actor: farmer, actorRole: 'FARMER', action: 'ACCOUNT_REGISTERED', entityType: 'FARMER', entityId: farmer._id, entityRef: username });
+  await referrals.ensureCode(farmer);
+  await referrals.recordReferral(null, farmer, referredBy);
 
   farmer.userType = 'farmer';
   res.status(201).json(sessionPayload(farmer, 'farmer', signToken(farmer, 'farmer')));
@@ -168,6 +173,7 @@ exports.registerFarmer = async (req, res) => {
 // @route   GET /api/auth/me
 // Farmers and partners also get a renewed token, so a saved session never expires while the app is used.
 exports.getMe = async (req, res) => {
+  if (req.userType === 'farmer') await referrals.ensureCode(req.user); // accounts made before refer & earn
   res.status(200).json({
     success: true,
     ...(req.userType !== 'admin' && { token: signToken(req.user, req.userType) }),
@@ -274,6 +280,7 @@ exports.deleteMe = async (req, res) => {
   await farmer.save({ validateBeforeSave: false });
   if (ownerId) await CartItem.deleteMany({ owner_id: ownerId });
   await PasswordResetRequest.deleteMany({ userId: id }).catch(() => {});
+  await referrals.forgetFarmer(farmer._id).catch((e) => console.error('[referral] cleanup failed:', e.message));
 
   await audit(req, { action: 'ACCOUNT_DELETED', entityType: 'FARMER', entityId: farmer._id, reason: 'Deleted by the farmer' });
   res.status(200).json({ success: true, message: t(req, 'ACCOUNT_DELETED') });

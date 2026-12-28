@@ -22,6 +22,7 @@ router.patch('/:id/cancel', c.cancelOrder); // farmer (own) or admin with ORDERS
 router.patch('/:id/verification', requirePermission(P.ORDERS_APPROVE), c.recordVerification);
 router.patch('/:id/approve', requirePermission(P.ORDERS_APPROVE), c.approveOrder);
 router.patch('/:id/reject', requirePermission(P.ORDERS_APPROVE), c.rejectOrder);
+router.patch('/:id/deal-discount', requirePermission(P.ORDERS_APPROVE), c.setDealDiscount);
 
 // Admin — delivery assignment
 router.patch('/:id/assign', requirePermission(P.ORDERS_ASSIGN), c.assignPartner);

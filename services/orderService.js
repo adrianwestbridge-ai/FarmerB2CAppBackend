@@ -1,6 +1,7 @@
 const Order = require('../models/Order');
 const Product = require('../models/Product');
 const Partner = require('../models/Partner');
+const Farmer = require('../models/Farmer');
 const CartItem = require('../models/CartItem');
 const { nextNumber } = require('../models/Counter');
 const { AppError } = require('../utils/i18n');
@@ -9,6 +10,8 @@ const { getSettings } = require('../utils/settings');
 const { cleanText, cleanImage, toMoney, requireValidId } = require('../utils/validators');
 const { priceCart } = require('./pricingService');
 const payments = require('./paymentService');
+const wallet = require('./walletService');
+const referrals = require('./referralService');
 
 // Statuses from which the reserved stock is still held by the order (goods not handed over).
 const STOCK_HELD = ['PENDING_APPROVAL', 'APPROVED', 'ASSIGNED', 'DELIVERY_FAILED'];
@@ -110,6 +113,45 @@ const clearAssignment = (order) => {
   order.assignedByName = '';
 };
 
+// ─── Wallet (refer & earn) ───────────────────────────────────────────────────
+
+/**
+ * Wallet money the farmer can put towards this quote (only when they asked for it).
+ * Reads the balance fresh; the debit at placement is atomic anyway.
+ */
+const walletForQuote = async (farmerId, quote, useWallet) => {
+  if (!(useWallet === true || useWallet === 'true')) return 0;
+  const settings = await getSettings();
+  if (settings.walletRedeemEnabled === false) return 0;
+  const fresh = await Farmer.findById(farmerId).select('walletBalance');
+  return wallet.usableFor(fresh ? fresh.walletBalance : 0, quote.itemsTotal);
+};
+
+/** Quote with the wallet applied (what the checkout screen shows and what placement charges). */
+const applyWallet = (quote, walletUsed, walletBalance) => ({
+  ...quote,
+  walletBalance: toMoney(walletBalance || 0),
+  walletUsed: toMoney(walletUsed),
+  totalBeforeWallet: quote.totalAmount,
+  totalAmount: toMoney(quote.totalAmount - walletUsed),
+});
+
+/** Give back the wallet money of an order that ended without delivery. Idempotent. */
+const refundWallet = async (req, order, note) => {
+  const due = toMoney((order.walletUsed || 0) - (order.walletRefunded || 0));
+  if (!(due > 0)) return;
+  const before = order.walletRefunded || 0;
+  const res = await Order.updateOne({ _id: order._id, walletRefunded: before }, { $set: { walletRefunded: toMoney(before + due) } });
+  if (res.modifiedCount !== 1) return; // refunded by another request
+  order.walletRefunded = toMoney(before + due);
+  try {
+    await wallet.credit(req, order.farmerId, due, { type: 'ORDER_REFUND', orderId: order._id, orderNumber: order.orderNumber, note });
+  } catch (err) {
+    await Order.updateOne({ _id: order._id }, { $set: { walletRefunded: before } });
+    console.error('[wallet] refund failed for order', order.orderNumber, err.message);
+  }
+};
+
 // ─── Farmer: place order ─────────────────────────────────────────────────────
 
 const { PAYMENT_REF_RE, normalizeReference } = payments;
@@ -142,12 +184,14 @@ const placeOrder = async (req, body) => {
   }
 
   const quote = await priceCart(body.items, { strict: true });
+  const walletUse = await walletForQuote(farmer._id, quote, body.useWallet);
+  const totalAmount = toMoney(quote.totalAmount - walletUse);
 
   // The farmer confirmed a specific final amount; refuse silently charging something else.
   if (body.expectedTotal !== undefined && body.expectedTotal !== null) {
-    if (toMoney(body.expectedTotal) !== quote.totalAmount) {
+    if (toMoney(body.expectedTotal) !== totalAmount) {
       const err = new AppError(409, 'PRICE_CHANGED');
-      err.data = quote;
+      err.data = applyWallet(quote, walletUse, farmer.walletBalance);
       throw err;
     }
   }
@@ -156,6 +200,7 @@ const placeOrder = async (req, body) => {
 
   const now = new Date();
   let order;
+  let walletDebited = false;
   try {
     order = new Order({
       orderNumber: await nextNumber('ORD'),
@@ -169,7 +214,8 @@ const placeOrder = async (req, body) => {
       subtotal: quote.subtotal,
       discount: quote.discount,
       deliveryCharge: quote.deliveryCharge,
-      totalAmount: quote.totalAmount,
+      walletUsed: walletUse,
+      totalAmount,
       status: 'PENDING_APPROVAL',
       statusHistory: [{ status: 'PENDING_APPROVAL', at: now, ...actorOf(req), note: 'Order placed' }],
       trackingNote: 'Waiting for admin approval',
@@ -179,15 +225,22 @@ const placeOrder = async (req, body) => {
       settlementStatus: 'NOT_APPLICABLE',
       idempotencyKey,
     });
-    if (paymentMethod === 'ONLINE') {
+    if (walletUse > 0) {
+      await wallet.debit(req, farmer._id, walletUse, { type: 'ORDER_REDEEM', orderId: order._id, orderNumber: order.orderNumber, note: `Used on order ${order.orderNumber}` });
+      walletDebited = true;
+    }
+    if (paymentMethod === 'ONLINE' && order.totalAmount > 0) {
       // The farmer may pay only part by QR (paidAmount); the rest is collected in cash on delivery.
       await payments.addFarmerPayment(req, order, { paymentReference, amount: body.paidAmount });
     } else {
-      payments.recomputePayment(order, req, 'Cash on delivery');
+      payments.recomputePayment(order, req, walletUse > 0 && order.totalAmount === 0 ? `Paid from wallet ₹${walletUse}` : 'Cash on delivery');
     }
     await order.save();
   } catch (err) {
     await releaseStock(quote.items);
+    if (walletDebited) {
+      await wallet.credit(req, farmer._id, walletUse, { type: 'ORDER_REFUND', orderId: order._id, orderNumber: order.orderNumber, note: 'Order could not be placed' }).catch((e) => console.error('[wallet] could not return money:', e.message));
+    }
     if (err && err.code === 11000) {
       if (idempotencyKey && err.keyPattern && err.keyPattern.idempotencyKey) {
         const existing = await Order.findOne({ farmerId: farmer._id, idempotencyKey });
@@ -203,7 +256,7 @@ const placeOrder = async (req, body) => {
 
   await auditOrder(req, order, 'ORDER_PLACED', {
     toStatus: 'PENDING_APPROVAL',
-    metadata: { totalAmount: order.totalAmount, discount: order.discount, paymentMethod, items: order.items.length },
+    metadata: { totalAmount: order.totalAmount, discount: order.discount, walletUsed: order.walletUsed, paymentMethod, items: order.items.length },
   });
 
   return { order, duplicate: false };
@@ -251,6 +304,7 @@ const rejectOrder = async (req, id, { reason }) => {
   settlePaymentOnTermination(order, req);
   await saveOrder(order);
   await releaseStock(order.items);
+  await refundWallet(req, order, `Order ${order.orderNumber} rejected`);
   await auditOrder(req, order, 'ORDER_REJECTED', { fromStatus: 'PENDING_APPROVAL', toStatus: 'REJECTED', reason: clean });
   return order;
 };
@@ -285,6 +339,7 @@ const cancelOrder = async (req, id, { reason }) => {
   settlePaymentOnTermination(order, req);
   await saveOrder(order);
   await releaseStock(order.items);
+  await refundWallet(req, order, `Order ${order.orderNumber} cancelled`);
   await auditOrder(req, order, 'ORDER_CANCELLED', { fromStatus, toStatus: 'CANCELLED', reason: clean });
   return order;
 };
@@ -445,6 +500,8 @@ const partnerDeliver = async (req, id, body) => {
     toStatus: 'DELIVERED',
     metadata: { amountCollected: order.amountCollected, expected: order.expectedCollection, collectionStatus: order.collectionStatus },
   });
+  // Refer & earn: the farmer's first delivered order pays whoever referred them.
+  await referrals.onOrderDelivered(req, order);
   return order;
 };
 
@@ -477,6 +534,82 @@ const releaseOrdersOfPartner = async (req, partner, reason) => {
     await auditOrder(req, order, 'DELIVERY_RELEASED', { fromStatus: 'ASSIGNED', toStatus: 'APPROVED', reason });
   }
   return orders.length;
+};
+
+// ─── Admin: deal discount ────────────────────────────────────────────────────
+
+// Until the goods leave with a delivery partner.
+const DEAL_STATUSES = ['PENDING_APPROVAL', 'APPROVED', 'ASSIGNED'];
+
+/**
+ * Admin gives a discount the farmer was promised on the phone, per product line:
+ *   { lines: [{ productId, type: 'AMOUNT' | 'PERCENT', value }], reason }
+ * AMOUNT = ₹ off the whole line, PERCENT = % of the line after any offer. value 0 removes it.
+ * Lines not listed keep their current deal. The delivery charge never changes.
+ */
+const setDealDiscount = async (req, id, body = {}) => {
+  const reason = requireReason(body.reason);
+  const order = await loadOrder(id);
+  assertStatus(order, DEAL_STATUSES);
+  if (!Array.isArray(body.lines) || body.lines.length === 0) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+
+  const wanted = new Map();
+  body.lines.forEach((l) => {
+    const type = String((l && l.type) || 'AMOUNT').toUpperCase();
+    const value = Number(l && l.value);
+    if (!['AMOUNT', 'PERCENT'].includes(type) || !Number.isFinite(value) || value < 0 || (type === 'PERCENT' && value > 100)) {
+      throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+    }
+    wanted.set(String(l.productId || ''), { type, value: toMoney(value) });
+  });
+  const ids = new Set(order.items.map((i) => String(i.productId)));
+  if ([...wanted.keys()].some((pid) => !ids.has(pid))) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+
+  const fromDeal = toMoney(order.dealDiscount || 0);
+  const fromTotal = toMoney(order.totalAmount);
+
+  order.items.forEach((item) => {
+    const want = wanted.get(String(item.productId));
+    if (!want) return;
+    const base = toMoney(item.lineSubtotal - (item.lineDiscount || 0));
+    const amount = want.type === 'PERCENT' ? toMoney((base * want.value) / 100) : want.value;
+    if (amount > base) throw new AppError(400, 'DEAL_DISCOUNT_TOO_HIGH', { name: item.productName, max: base });
+    item.dealDiscountType = amount > 0 ? want.type : '';
+    item.dealDiscountValue = amount > 0 ? want.value : 0;
+    item.dealDiscount = amount;
+    item.lineTotal = toMoney(base - amount);
+  });
+
+  const offerDiscount = toMoney(order.items.reduce((s, i) => s + (i.lineDiscount || 0), 0));
+  const dealDiscount = toMoney(order.items.reduce((s, i) => s + (i.dealDiscount || 0), 0));
+  const itemsTotal = toMoney(order.subtotal - offerDiscount - dealDiscount);
+  // Wallet money can never be more than the items now cost; the rest goes back to the wallet.
+  const walletExcess = toMoney(Math.max(0, (order.walletUsed || 0) - itemsTotal));
+  const walletUsed = toMoney((order.walletUsed || 0) - walletExcess);
+  const totalAmount = toMoney(itemsTotal - walletUsed + (order.deliveryCharge || 0));
+
+  // Money the farmer already paid (or reported) by QR must still fit in the new total.
+  const alreadyIn = toMoney((order.amountPaidOnline || 0) + (order.amountPendingOnline || 0));
+  if (totalAmount < alreadyIn) throw new AppError(400, 'DEAL_DISCOUNT_PAID', { paid: alreadyIn });
+
+  order.dealDiscount = dealDiscount;
+  order.discount = toMoney(offerDiscount + dealDiscount);
+  order.walletUsed = walletUsed;
+  order.totalAmount = totalAmount;
+  order.dealDiscountReason = dealDiscount > 0 ? reason : '';
+  order.dealHistory.push({ at: new Date(), ...actorOf(req), fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, reason });
+  payments.recomputePayment(order, req, `Deal discount ₹${dealDiscount}: total ₹${fromTotal} → ₹${totalAmount}`);
+  await saveOrder(order);
+
+  if (walletExcess > 0) {
+    await wallet.credit(req, order.farmerId, walletExcess, { type: 'ORDER_REFUND', orderId: order._id, orderNumber: order.orderNumber, note: `Deal discount on ${order.orderNumber}: unused wallet money returned` })
+      .catch((e) => console.error('[wallet] deal refund failed:', e.message));
+  }
+  await auditOrder(req, order, 'ORDER_DEAL_DISCOUNT', {
+    reason,
+    metadata: { fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, walletReturned: walletExcess },
+  });
+  return order;
 };
 
 // ─── Payments ────────────────────────────────────────────────────────────────
@@ -572,7 +705,11 @@ const recordRefund = async (req, id, { refundReference, amount, reason }) => {
 
 module.exports = {
   STOCK_HELD,
+  DEAL_STATUSES,
   placeOrder,
+  setDealDiscount,
+  walletForQuote,
+  applyWallet,
   recordVerification,
   approveOrder,
   rejectOrder,

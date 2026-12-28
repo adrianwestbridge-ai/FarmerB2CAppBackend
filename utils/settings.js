@@ -49,6 +49,9 @@ const publicSettings = (s) => ({
   upiQrImage: s.upiQrImage || DEFAULT_QR,
   helplineNumber: s.helplineNumber || '',
   partnerEarningPerDelivery: s.partnerEarningPerDelivery,
+  referralEnabled: s.referralEnabled !== false,
+  referralReward: s.referralReward === undefined ? 50 : s.referralReward,
+  walletRedeemEnabled: s.walletRedeemEnabled !== false,
 });
 
 module.exports = { getSettings, publicSettings, DEFAULT_QR };

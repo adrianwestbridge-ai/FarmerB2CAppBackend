@@ -4,6 +4,7 @@ const { audit } = require('../utils/audit');
 const { requireValidId, escapeRegex, cleanText, cleanImage, normalizePhone } = require('../utils/validators');
 const { assertUsername, assertPhone, assertPassword } = require('../utils/identity');
 const { farmerStats, emptyFarmerStats, recentOrdersOfFarmer } = require('../services/userStats');
+const referrals = require('../services/referralService');
 
 // @route GET /api/farmers?search&status&page&limit  (admin)
 exports.getFarmers = async (req, res) => {
@@ -48,6 +49,7 @@ exports.createFarmer = async (req, res) => {
   const password = assertPassword(body.password, body.confirmPassword);
   const name = cleanText(body.name, 100);
   if (!name) throw new AppError(400, 'NAME_REQUIRED');
+  const referredBy = await referrals.findReferrer(body.referralCode);
 
   const farmer = await Farmer.create({
     owner_id: `farmer_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -64,6 +66,8 @@ exports.createFarmer = async (req, res) => {
     createdBy: String(req.user._id),
   });
   await audit(req, { action: 'FARMER_CREATED', entityType: 'FARMER', entityId: farmer._id, entityRef: username, toStatus: 'Active' });
+  await referrals.ensureCode(farmer);
+  await referrals.recordReferral(req, farmer, referredBy);
   res.status(201).json({ success: true, data: farmer });
 };
 

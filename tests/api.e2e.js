@@ -1207,6 +1207,275 @@ async function login(identifier, password) {
     expectStatus(await call('POST', '/partners', { token: ctx.superAdmin.token, body: { name: 'New Rider', phoneNumber: phone, password: 'Rider@123', confirmPassword: 'Rider@123' } }), 201);
   });
 
+
+  // ═══ 14. Refer & earn, wallet, deal discount ═══════════════════════════════
+  console.log('\n14. Refer & earn, wallet and deal discount');
+
+  const newFarmer = async (name, extra = {}) => {
+    const p = phone();
+    const u = `ref_${rnd()}`;
+    const r = await call('POST', '/auth/register', { body: { phoneNumber: p, username: u, name, password: 'secret1', confirmPassword: 'secret1', ...extra } });
+    return { res: r, phone: p, username: u };
+  };
+  const deliverAll = async (o) => {
+    await approve(o._id);
+    expectStatus(await call('PUT', '/auth/me', { token: ctx.partnerA.token, body: { online: true } }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/accept`, { token: ctx.partnerA.token }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/pickup`, { token: ctx.partnerA.token }), 200);
+    const cur = expectStatus(await call('GET', `/orders/${o._id}`, { token: ctx.partnerA.token }), 200).data;
+    return expectStatus(await call('PATCH', `/orders/${o._id}/deliver`, { token: ctx.partnerA.token, body: { amountCollected: cur.expectedCollection } }), 200).data;
+  };
+  const walletOf = async (token) => expectStatus(await call('GET', '/referrals/me', { token }), 200).data;
+  const ref = {};
+
+  await step('every farmer gets a referral code; old accounts get one on their next login', async () => {
+    const a = await newFarmer('Asha Referrer');
+    const body = expectStatus(a.res, 201);
+    assert.match(body.data.referralCode, /^[A-Z2-9]{7,8}$/);
+    ref.a = { token: body.token, code: body.data.referralCode, id: body.data._id };
+    const me = expectStatus(await call('GET', '/auth/me', { token: ctx.farmer.token }), 200).data;
+    assert.ok(me.referralCode, 'seeded farmer got a code');
+    const mine = await walletOf(ref.a.token);
+    assert.equal(mine.code, ref.a.code);
+    assert.equal(mine.walletBalance, 0);
+    assert.equal(mine.rewardAmount, 50);
+    assert.equal(mine.stats.invited, 0);
+  });
+
+  await step('a wrong referral code is refused (English & Hindi); no account is created', async () => {
+    let r = (await newFarmer('Wrong Code', { referralCode: 'NOPE999' })).res;
+    expectStatus(r, 400); assert.equal(r.body.code, 'REFERRAL_CODE_INVALID');
+    const p = phone();
+    r = await call('POST', '/auth/register', { lang: 'hi', body: { phoneNumber: p, username: `ref_${rnd()}`, name: 'X', password: 'secret1', confirmPassword: 'secret1', referralCode: 'ZZZZ2222' } });
+    expectStatus(r, 400); assert.match(r.body.message, /रेफ़रल कोड/);
+    // The number is still free (nothing was saved).
+    expectStatus(await call('POST', '/auth/register', { body: { phoneNumber: p, username: `ref_${rnd()}`, name: 'X', password: 'secret1', confirmPassword: 'secret1' } }), 201);
+  });
+
+  await step('friend joins with the code (any case / spaces) → PENDING; nothing is paid for a sign-up', async () => {
+    const spaced = `${ref.a.code.slice(0, 3).toLowerCase()} ${ref.a.code.slice(3)}`;
+    const b = await newFarmer('Bhola Friend', { referralCode: spaced });
+    const body = expectStatus(b.res, 201);
+    ref.b = { token: body.token, id: body.data._id };
+    assert.equal(body.data.referredByCode, ref.a.code);
+    const mine = await walletOf(ref.a.token);
+    assert.equal(mine.stats.invited, 1);
+    assert.equal(mine.stats.pending, 1);
+    assert.equal(mine.stats.pendingAmount, 50);
+    assert.equal(mine.walletBalance, 0);
+    assert.equal(mine.referrals[0].name, 'Bhola Friend');
+    assert.equal(mine.referrals[0].phone, undefined, 'friends\' numbers are not shown to farmers');
+    const theirs = await walletOf(ref.b.token);
+    assert.equal(theirs.referredBy.code, ref.a.code);
+  });
+
+  await step('staff see referrals (all three roles); partners and farmers do not', async () => {
+    for (const who of [ctx.superAdmin, ctx.opsAdmin, ctx.accounts]) {
+      const s = expectStatus(await call('GET', '/referrals/summary', { token: who.token }), 200).data;
+      assert.ok(s.totals.pending >= 1);
+      assert.ok(Array.isArray(s.daily) && s.daily.length >= 28);
+    }
+    const list = expectStatus(await call('GET', `/referrals?q=${encodeURIComponent('Bhola Friend')}`, { token: ctx.accounts.token }), 200);
+    assert.equal(list.data.length, 1);
+    assert.equal(list.data[0].referrerName, 'Asha Referrer');
+    assert.equal(list.data[0].status, 'PENDING');
+    expectStatus(await call('GET', '/referrals/summary', { token: ctx.partnerA.token }), 403);
+    expectStatus(await call('GET', '/referrals', { token: ref.a.token }), 403);
+    expectStatus(await call('GET', '/referrals/me', { token: ctx.opsAdmin.token }), 403);
+  });
+
+  await step('friend\'s first order delivered → ₹50 lands in the referrer\'s wallet, only once', async () => {
+    const o = await placeCod(ref.b.token);
+    // Approved is not enough.
+    await approve(o._id);
+    assert.equal((await walletOf(ref.a.token)).walletBalance, 0);
+    expectStatus(await call('PUT', '/auth/me', { token: ctx.partnerA.token, body: { online: true } }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/accept`, { token: ctx.partnerA.token }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/pickup`, { token: ctx.partnerA.token }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/deliver`, { token: ctx.partnerA.token, body: { amountCollected: o.totalAmount } }), 200);
+    let mine = await walletOf(ref.a.token);
+    assert.equal(mine.walletBalance, 50);
+    assert.equal(mine.stats.earned, 1);
+    assert.equal(mine.stats.totalEarned, 50);
+    assert.equal(mine.transactions[0].type, 'REFERRAL_REWARD');
+    assert.equal(mine.transactions[0].orderNumber, o.orderNumber);
+    // A second delivered order of the same friend pays nothing more.
+    await deliverAll(await placeCod(ref.b.token));
+    mine = await walletOf(ref.a.token);
+    assert.equal(mine.walletBalance, 50);
+    const r = expectStatus(await call('GET', `/referrals?referrerId=${ref.a.id}`, { token: ctx.superAdmin.token }), 200).data[0];
+    assert.equal(r.status, 'EARNED');
+    assert.equal(r.qualifyingOrderNumber, o.orderNumber);
+  });
+
+  await step('wallet at checkout: quote shows it, order uses it, cancelling gives it back', async () => {
+    const items = [{ productId: ctx.npk._id, quantity: 1 }];
+    const plain = expectStatus(await call('POST', '/orders/quote', { token: ref.a.token, body: { items } }), 200).data;
+    assert.equal(plain.walletBalance, 50);
+    assert.equal(plain.walletUsed, 0);
+    const q = expectStatus(await call('POST', '/orders/quote', { token: ref.a.token, body: { items, useWallet: true } }), 200).data;
+    const use = Math.min(50, plain.itemsTotal);
+    assert.equal(q.walletUsed, use);
+    assert.equal(q.totalAmount, money(plain.totalAmount - use));
+    // The confirmed amount must match the wallet-adjusted total.
+    let r = await call('POST', '/orders', { token: ref.a.token, body: { items, deliveryAddress: 'Farm', paymentMethod: 'COD', useWallet: true, expectedTotal: plain.totalAmount } });
+    expectStatus(r, 409); assert.equal(r.body.code, 'PRICE_CHANGED'); assert.equal(r.body.data.totalAmount, q.totalAmount);
+    const o = expectStatus(await call('POST', '/orders', { token: ref.a.token, body: { items, deliveryAddress: 'Farm', paymentMethod: 'COD', useWallet: true, expectedTotal: q.totalAmount } }), 201).data;
+    assert.equal(o.walletUsed, use);
+    assert.equal(o.totalAmount, q.totalAmount);
+    assert.equal(o.expectedCollection, q.totalAmount);
+    assert.equal((await walletOf(ref.a.token)).walletBalance, money(50 - use));
+    expectStatus(await call('PATCH', `/orders/${o._id}/cancel`, { token: ref.a.token, body: { reason: 'Changed my mind' } }), 200);
+    // Cancelling twice does not refund twice.
+    expectStatus(await call('PATCH', `/orders/${o._id}/cancel`, { token: ref.a.token, body: { reason: 'Again' } }), 409);
+    const mine = await walletOf(ref.a.token);
+    assert.equal(mine.walletBalance, 50);
+    assert.equal(mine.transactions[0].type, 'ORDER_REFUND');
+    assert.equal(mine.stats.redeemed, 0);
+  });
+
+  await step('Accounts team pays wallet money out (UPI needs a reference); cannot pay more than the balance', async () => {
+    let r = await call('POST', '/referrals/payout', { token: ctx.accounts.token, body: { farmerId: ref.a.id, amount: 20, method: 'UPI' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'PAYOUT_REFERENCE_REQUIRED');
+    r = await call('POST', '/referrals/payout', { token: ctx.accounts.token, body: { farmerId: ref.a.id, amount: 20, method: 'GOLD' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'PAYOUT_METHOD_INVALID');
+    const t = expectStatus(await call('POST', '/referrals/payout', { token: ctx.accounts.token, body: { farmerId: ref.a.id, amount: 20, method: 'UPI', reference: '998877665544' } }), 201).data;
+    assert.equal(t.balanceAfter, 30);
+    r = await call('POST', '/referrals/payout', { token: ctx.accounts.token, body: { farmerId: ref.a.id, amount: 31, method: 'CASH' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'WALLET_INSUFFICIENT');
+    expectStatus(await call('POST', '/referrals/payout', { token: ctx.partnerA.token, body: { farmerId: ref.a.id, amount: 1, method: 'CASH' } }), 403);
+    // Super Admin only: corrections.
+    expectStatus(await call('POST', '/referrals/adjust', { token: ctx.accounts.token, body: { farmerId: ref.a.id, amount: 5, direction: 'CREDIT', reason: 'Bonus' } }), 403);
+    const adj = expectStatus(await call('POST', '/referrals/adjust', { token: ctx.superAdmin.token, body: { farmerId: ref.a.id, amount: 5, direction: 'CREDIT', reason: 'Festival bonus' } }), 201).data;
+    assert.equal(adj.balanceAfter, 35);
+    const d = expectStatus(await call('GET', `/referrals/farmers/${ref.a.id}`, { token: ctx.accounts.token }), 200).data;
+    assert.equal(d.farmer.walletBalance, 35);
+    assert.equal(d.totals.earned, 50);
+    assert.equal(d.totals.paidOut, 20);
+    assert.equal(d.totals.adjusted, 5);
+    const w = expectStatus(await call('GET', `/referrals/wallets?q=${ref.a.code}`, { token: ctx.opsAdmin.token }), 200).data;
+    assert.equal(w.length, 1); assert.equal(w[0].walletBalance, 35); assert.equal(w[0].invited, 1);
+    const ledger = expectStatus(await call('GET', '/referrals/transactions?type=PAYOUT', { token: ctx.accounts.token }), 200).data;
+    assert.ok(ledger.some((x) => x.payoutReference === '998877665544' && x.byRole === 'ACCOUNTS'));
+  });
+
+  await step('admin gives a deal discount per product (₹ or %); total, cash to collect and farmer view follow', async () => {
+    const o = await placeCod(ref.b.token, [{ productId: ctx.npk._id, quantity: 2 }]);
+    const line = o.items[0];
+    const base = money(line.lineSubtotal - line.lineDiscount);
+    const path = `/orders/${o._id}/deal-discount`;
+    // Permissions and validation.
+    expectStatus(await call('PATCH', path, { token: ref.b.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 10 }], reason: 'Deal' } }), 403);
+    expectStatus(await call('PATCH', path, { token: ctx.accounts.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 10 }], reason: 'Deal' } }), 403);
+    let r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'PERCENT', value: 150 }], reason: 'Deal' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'DEAL_DISCOUNT_INVALID');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: base + 1 }], reason: 'Deal' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'DEAL_DISCOUNT_TOO_HIGH');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 10 }] } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'ORDER_REASON_REQUIRED');
+    // ₹100 off the line.
+    const flat = Math.min(100, base);
+    let d = expectStatus(await call('PATCH', path, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: flat }], reason: 'Bulk buyer, agreed on call' } }), 200).data;
+    assert.equal(d.dealDiscount, flat);
+    assert.equal(d.discount, money(o.discount + flat));
+    assert.equal(d.totalAmount, money(o.totalAmount - flat));
+    assert.equal(d.expectedCollection, d.totalAmount);
+    assert.equal(d.items[0].lineTotal, money(base - flat));
+    assert.equal(d.dealHistory.length, 1);
+    // 10% instead.
+    d = expectStatus(await call('PATCH', path, { token: ctx.superAdmin.token, body: { lines: [{ productId: line.productId, type: 'PERCENT', value: 10 }], reason: 'Changed to 10%' } }), 200).data;
+    assert.equal(d.dealDiscount, money(base * 0.1));
+    assert.equal(d.totalAmount, money(o.totalAmount - base * 0.1));
+    // Farmer sees the new total but not who changed it.
+    const fv = expectStatus(await call('GET', `/orders/${o._id}`, { token: ref.b.token }), 200).data;
+    assert.equal(fv.totalAmount, d.totalAmount);
+    assert.equal(fv.dealDiscount, d.dealDiscount);
+    assert.equal(fv.dealHistory, undefined);
+    // Partner collects the discounted amount; no more changes once out for delivery.
+    const delivered = await deliverAll(fv);
+    assert.equal(delivered.amountCollected, d.totalAmount);
+    assert.equal(delivered.paymentStatus, 'PAID');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 0 }], reason: 'Too late' } });
+    expectStatus(r, 409);
+    // Reports count it.
+    const s = expectStatus(await call('GET', '/reports/summary', { token: ctx.superAdmin.token }), 200).data;
+    assert.ok(s.financial.dealDiscounts >= d.dealDiscount);
+  });
+
+  await step('deal discount cannot go below money already paid online; wallet excess goes back', async () => {
+    // Wallet order: Asha has ₹35. A big deal leaves less to pay than the wallet covered → excess returned.
+    const items = [{ productId: ctx.npk._id, quantity: 1 }];
+    const q = expectStatus(await call('POST', '/orders/quote', { token: ref.a.token, body: { items, useWallet: true } }), 200).data;
+    const o = expectStatus(await call('POST', '/orders', { token: ref.a.token, body: { items, deliveryAddress: 'Farm', paymentMethod: 'COD', useWallet: true, expectedTotal: q.totalAmount } }), 201).data;
+    assert.equal(o.walletUsed, 35);
+    assert.equal((await walletOf(ref.a.token)).walletBalance, 0);
+    const line = o.items[0];
+    const base = money(line.lineSubtotal - line.lineDiscount);
+    const keep = 10; // the items now cost only ₹10 → ₹25 of the wallet money comes back
+    const d = expectStatus(await call('PATCH', `/orders/${o._id}/deal-discount`, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: money(base - keep) }], reason: 'Old stock clearance' } }), 200).data;
+    assert.equal(d.walletUsed, keep);
+    assert.equal(d.totalAmount, money(o.deliveryCharge));
+    assert.equal((await walletOf(ref.a.token)).walletBalance, 25);
+    // Rejecting returns the rest of the wallet money.
+    expectStatus(await call('PATCH', `/orders/${o._id}/reject`, { token: ctx.opsAdmin.token, body: { reason: 'Out of area' } }), 200);
+    assert.equal((await walletOf(ref.a.token)).walletBalance, 35);
+  });
+
+  await step('deal discount is refused when it would drop the total below a QR payment already made', async () => {
+    const items = [{ productId: ctx.npk._id, quantity: 1 }];
+    const q = expectStatus(await call('POST', '/orders/quote', { token: ref.b.token, body: { items } }), 200).data;
+    const paid = money(q.totalAmount - 5);
+    const o = expectStatus(await call('POST', '/orders', { token: ref.b.token, body: { items, deliveryAddress: 'Farm', paymentMethod: 'ONLINE', paymentReference: utr12(), paidAmount: paid } }), 201).data;
+    const line = o.items[0];
+    const r = await call('PATCH', `/orders/${o._id}/deal-discount`, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 10 }], reason: 'Try a deal' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'DEAL_DISCOUNT_PAID');
+    const ok = expectStatus(await call('PATCH', `/orders/${o._id}/deal-discount`, { token: ctx.opsAdmin.token, body: { lines: [{ productId: line.productId, type: 'AMOUNT', value: 5 }], reason: 'Small deal' } }), 200).data;
+    assert.equal(ok.totalAmount, paid);
+    assert.equal(ok.expectedCollection, 0);
+  });
+
+  await step('admin can add the referral code when creating a farmer; Super Admin can cancel a fake referral', async () => {
+    const p = phone();
+    const f = expectStatus(await call('POST', '/farmers', { token: ctx.opsAdmin.token, body: { phoneNumber: p, username: `ref_${rnd()}`, name: 'Chandu Offline', password: 'secret1', confirmPassword: 'secret1', referralCode: ref.a.code } }), 201).data;
+    const row = expectStatus(await call('GET', `/referrals?q=${p}`, { token: ctx.superAdmin.token }), 200).data[0];
+    assert.equal(row.referredId, f._id);
+    assert.equal(row.createdByRole, 'ADMIN');
+    expectStatus(await call('PATCH', `/referrals/${row._id}/cancel`, { token: ctx.opsAdmin.token, body: { reason: 'Fake' } }), 403);
+    const c = expectStatus(await call('PATCH', `/referrals/${row._id}/cancel`, { token: ctx.superAdmin.token, body: { reason: 'Same person, second number' } }), 200).data;
+    assert.equal(c.status, 'CANCELLED');
+    expectStatus(await call('PATCH', `/referrals/${row._id}/cancel`, { token: ctx.superAdmin.token, body: { reason: 'Again' } }), 409);
+    // Its delivery pays nothing.
+    const chandu = await login(p, 'secret1');
+    const before = (await walletOf(ref.a.token)).walletBalance;
+    await deliverAll(await placeCod(chandu.token));
+    assert.equal((await walletOf(ref.a.token)).walletBalance, before);
+  });
+
+  await step('Super Admin can switch refer & earn off and change the reward', async () => {
+    expectStatus(await call('PUT', '/settings', { token: ctx.superAdmin.token, body: { referralReward: 75 } }), 200);
+    let pub = expectStatus(await call('GET', '/settings/public'), 200).data;
+    assert.equal(pub.referralReward, 75);
+    expectStatus(await call('PUT', '/settings', { token: ctx.superAdmin.token, body: { referralEnabled: false } }), 200);
+    const r = (await newFarmer('Late Joiner', { referralCode: ref.a.code })).res;
+    expectStatus(r, 400); assert.equal(r.body.code, 'REFERRAL_DISABLED');
+    expectStatus(await call('PUT', '/settings', { token: ctx.superAdmin.token, body: { referralEnabled: true, referralReward: 50 } }), 200);
+    pub = expectStatus(await call('GET', '/settings/public'), 200).data;
+    assert.equal(pub.referralEnabled, true);
+  });
+
+  await step('Excel export has the referral and wallet sheets', async () => {
+    const link = expectStatus(await call('POST', '/reports/export-link', { token: ctx.superAdmin.token, body: {} }), 200).data;
+    const res = await fetch(link.url.startsWith('http') ? link.url : `${API.replace(/\/api$/, '')}${link.url}`);
+    assert.equal(res.status, 200);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const ExcelJS = require('exceljs');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buf);
+    assert.ok(wb.getWorksheet('Referrals'), 'Referrals sheet');
+    assert.ok(wb.getWorksheet('Wallet ledger'), 'Wallet ledger sheet');
+    assert.ok(wb.getWorksheet('Referrals').rowCount >= 3);
+  });
+
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(failures.length ? 1 : 0);
 })().catch((err) => {

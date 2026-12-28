@@ -33,6 +33,7 @@ const serializeOrder = (order, userType) => {
     delete o.refundedBy;
     delete o.cancelledBy;
     delete o.settlementId;
+    delete o.dealHistory;
     o.statusHistory = (o.statusHistory || []).map(stripActor);
     o.paymentHistory = (o.paymentHistory || []).map(stripActor);
   } else if (userType === 'partner') {
@@ -41,6 +42,7 @@ const serializeOrder = (order, userType) => {
     delete o.paymentVerifiedBy;
     delete o.refundedBy;
     delete o.cancelledBy;
+    delete o.dealHistory;
     o.paymentHistory = (o.paymentHistory || []).map(stripActor);
   }
   return o;
@@ -177,9 +179,12 @@ exports.getOrderById = async (req, res) => {
 // ─── Farmer ──────────────────────────────────────────────────────────────────
 
 // @route POST /api/orders/quote — price breakdown for the cart / checkout screen
+// Body: { items, useWallet? }. Always reports the wallet balance so the app can offer it.
 exports.quote = async (req, res) => {
-  const quote = await priceCart((req.body || {}).items, { strict: false });
-  res.status(200).json({ success: true, data: quote });
+  const body = req.body || {};
+  const quote = await priceCart(body.items, { strict: false });
+  const walletUsed = await svc.walletForQuote(req.user._id, quote, body.useWallet);
+  res.status(200).json({ success: true, data: svc.applyWallet(quote, walletUsed, req.user.walletBalance) });
 };
 
 // @route POST /api/orders
@@ -230,6 +235,7 @@ exports.assignPartner = respond(svc.adminAssign);
 exports.releaseOrder = respond(svc.adminRelease);
 exports.verifyPayment = respond(svc.verifyPayment);
 exports.recordRefund = respond(svc.recordRefund);
+exports.setDealDiscount = respond(svc.setDealDiscount);
 const respondEntry = (fn) => async (req, res) => {
   const order = await fn(req, req.params.id, req.params.entryId, req.body || {});
   res.status(200).json({ success: true, data: serializeOrder(order, req.userType) });

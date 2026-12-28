@@ -19,6 +19,14 @@ const farmerSchema = new mongoose.Schema({
   status: { type: String, default: 'Active', enum: ['Active', 'Suspended', 'Pending', 'Deleted'] },
   deletedAt: { type: Date, default: null },
   createdBy: { type: String, default: null },
+
+  // Refer & earn. Every farmer gets a share code; a new farmer may enter someone's code at sign-up.
+  // The ₹ reward lands in the wallet once the new farmer's first order is delivered.
+  referralCode: { type: String, unique: true, sparse: true, trim: true, uppercase: true },
+  referredBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Farmer', default: null, index: true },
+  referredByCode: { type: String, default: '' },
+  // Wallet balance (₹). Changed only through services/walletService (atomic, with a ledger entry).
+  walletBalance: { type: Number, default: 0, min: 0 },
 }, {
   timestamps: true,
 });

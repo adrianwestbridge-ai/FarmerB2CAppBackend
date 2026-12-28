@@ -93,6 +93,8 @@ exports.summary = async (req, res) => {
             activeOrderValue: { $sum: { $cond: [{ $in: ['$status', ['REJECTED', 'CANCELLED']] }, 0, '$totalAmount'] } },
             mrpValue: { $sum: { $cond: [{ $in: ['$status', ['REJECTED', 'CANCELLED']] }, 0, '$mrpTotal'] } },
             discounts: { $sum: { $cond: [{ $in: ['$status', ['REJECTED', 'CANCELLED']] }, 0, '$discount'] } },
+            dealDiscounts: { $sum: { $cond: [{ $in: ['$status', ['REJECTED', 'CANCELLED']] }, 0, { $ifNull: ['$dealDiscount', 0] }] } },
+            walletUsed: { $sum: { $cond: [{ $in: ['$status', ['REJECTED', 'CANCELLED']] }, 0, { $ifNull: ['$walletUsed', 0] }] } },
             deliveryCharges: { $sum: { $cond: [{ $eq: ['$status', 'DELIVERED'] }, '$deliveryCharge', 0] } },
             completedSales: { $sum: { $cond: [{ $eq: ['$status', 'DELIVERED'] }, '$totalAmount', 0] } },
             // Cash taken on delivery (any order) and QR / UPI money confirmed by the Accounts team.
@@ -181,7 +183,9 @@ exports.summary = async (req, res) => {
       orderValue: m('orderValue'),               // everything placed (incl. later rejected/cancelled)
       activeOrderValue: m('activeOrderValue'),   // excluding rejected / cancelled
       mrpValue: m('mrpValue'),
-      discounts: m('discounts'),
+      discounts: m('discounts'),                 // offer + deal discounts
+      dealDiscounts: m('dealDiscounts'),         // the part given by admins as deals
+      walletUsed: m('walletUsed'),               // refer & earn wallet money spent on orders
       completedSales: m('completedSales'),       // delivered orders
       deliveryCharges: m('deliveryCharges'),
       collected: {
@@ -258,6 +262,9 @@ exports.orders = async (req, res) => {
       { label: 'Items', value: (o) => o.items.map((i) => `${i.productName} x${i.quantity}`).join('; ') },
       { label: 'Subtotal (INR)', value: 'subtotal' },
       { label: 'Discount (INR)', value: 'discount' },
+      { label: 'Deal discount (INR)', value: (o) => o.dealDiscount || 0 },
+      { label: 'Deal reason', value: (o) => o.dealDiscountReason || '' },
+      { label: 'Wallet used (INR)', value: (o) => o.walletUsed || 0 },
       { label: 'Delivery (INR)', value: 'deliveryCharge' },
       { label: 'Total (INR)', value: 'totalAmount' },
       { label: 'Payment mode', value: 'paymentMethod' },
@@ -492,7 +499,7 @@ exports.products = async (req, res) => {
         name: { $last: '$items.productName' },
         unitsSold: { $sum: '$items.quantity' },
         grossValue: { $sum: '$items.lineSubtotal' },
-        discount: { $sum: '$items.lineDiscount' },
+        discount: { $sum: { $add: ['$items.lineDiscount', { $ifNull: ['$items.dealDiscount', 0] }] } },
         netValue: { $sum: '$items.lineTotal' },
       },
     },

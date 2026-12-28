@@ -56,7 +56,8 @@ const recomputePayment = (order, req, note = '') => {
     order.expectedCollection = 0;
     if (order.collectionStatus === 'PENDING') order.collectionStatus = 'NOT_APPLICABLE';
   } else {
-    if (received >= toMoney(order.totalAmount) && order.totalAmount > 0) next = 'PAID';
+    // A total of ₹0 is "paid" only when a wallet / deal discount covered everything.
+    if (received >= toMoney(order.totalAmount) && (order.totalAmount > 0 || (order.walletUsed || 0) > 0 || (order.dealDiscount || 0) > 0)) next = 'PAID';
     else if (pending > 0) next = 'AWAITING_VERIFICATION';
     else if (received > 0) next = 'PARTIALLY_PAID';
     else if (last && last.status === 'REJECTED') next = 'FAILED';

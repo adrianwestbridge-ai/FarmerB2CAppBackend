@@ -37,8 +37,24 @@ const itemSchema = new mongoose.Schema({
   offerDiscountType: { type: String, default: '' },
   offerDiscountValue: { type: Number, default: 0 },
   discountPerUnit: { type: Number, default: 0 },
-  lineDiscount: { type: Number, default: 0 },
-  lineTotal: { type: Number, required: true },
+  lineDiscount: { type: Number, default: 0 },          // offer discount for the line
+  // Deal discount an admin agreed with the farmer on the phone (AMOUNT = ₹ off the line, PERCENT = % of the line after the offer).
+  dealDiscountType: { type: String, enum: ['', 'AMOUNT', 'PERCENT'], default: '' },
+  dealDiscountValue: { type: Number, default: 0 },
+  dealDiscount: { type: Number, default: 0 },          // ₹ taken off this line by the deal
+  lineTotal: { type: Number, required: true },         // lineSubtotal − lineDiscount − dealDiscount
+}, { _id: false });
+
+const dealEventSchema = new mongoose.Schema({
+  at: { type: Date, default: Date.now },
+  byId: { type: String, default: null },
+  byRole: { type: String, default: '' },
+  byName: { type: String, default: '' },
+  fromDealDiscount: { type: Number, default: 0 },
+  toDealDiscount: { type: Number, default: 0 },
+  fromTotal: { type: Number, default: 0 },
+  toTotal: { type: Number, default: 0 },
+  reason: { type: String, default: '' },
 }, { _id: false });
 
 const historySchema = new mongoose.Schema({
@@ -116,9 +132,15 @@ const orderSchema = new mongoose.Schema({
   items: { type: [itemSchema], validate: (v) => Array.isArray(v) && v.length > 0 },
   mrpTotal: { type: Number, required: true },
   subtotal: { type: Number, required: true },
-  discount: { type: Number, default: 0 },
+  discount: { type: Number, default: 0 },          // offer discounts + deal discounts
+  dealDiscount: { type: Number, default: 0 },      // the deal part of `discount`
+  dealDiscountReason: { type: String, default: '' },
+  dealHistory: { type: [dealEventSchema], default: [] },
   deliveryCharge: { type: Number, default: 0 },
-  totalAmount: { type: Number, required: true, min: 0 },
+  // Wallet money (refer & earn) the farmer used on this order; returned to the wallet if the order ends without delivery.
+  walletUsed: { type: Number, default: 0, min: 0 },
+  walletRefunded: { type: Number, default: 0, min: 0 },
+  totalAmount: { type: Number, required: true, min: 0 }, // subtotal − discount − walletUsed + deliveryCharge
 
   // Order lifecycle
   status: { type: String, enum: ORDER_STATUSES, default: 'PENDING_APPROVAL', index: true },

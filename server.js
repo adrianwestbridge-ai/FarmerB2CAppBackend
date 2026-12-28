@@ -25,6 +25,7 @@ const reportRoutes = require("./routes/reportRoutes");
 const passwordResetRoutes = require("./routes/passwordResetRoutes");
 const paymentRoutes = require("./routes/paymentRoutes");
 const legalRoutes = require("./routes/legalRoutes");
+const referralRoutes = require("./routes/referralRoutes");
 
 // App Config
 const app = express();
@@ -80,6 +81,7 @@ app.use("/api/settings", settingsRoutes);
 app.use("/api/reports", reportRoutes);
 app.use("/api/password-resets", passwordResetRoutes);
 app.use("/api/payments", paymentRoutes);
+app.use("/api/referrals", referralRoutes);
 
 app.use("/api", (req, res) => {
   res.status(404).json({ success: false, code: "NOT_FOUND", message: t(req, "NOT_FOUND") });

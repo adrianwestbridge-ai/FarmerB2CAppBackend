@@ -32,12 +32,13 @@ exports.updateSettings = async (req, res) => {
   money('deliveryFee');
   money('freeDeliveryAbove');
   money('partnerEarningPerDelivery');
+  money('referralReward');
 
   if (body.loginMethod !== undefined) {
     if (!['USERNAME_OR_MOBILE', 'USERNAME', 'MOBILE'].includes(body.loginMethod)) throw new AppError(400, 'SETTINGS_INVALID');
     settings.loginMethod = body.loginMethod;
   }
-  ['codEnabled', 'onlineEnabled'].forEach((k) => {
+  ['codEnabled', 'onlineEnabled', 'referralEnabled', 'walletRedeemEnabled'].forEach((k) => {
     if (body[k] !== undefined) settings[k] = body[k] === true || body[k] === 'true';
   });
   if (!settings.codEnabled && !settings.onlineEnabled) throw new AppError(400, 'SETTINGS_INVALID');

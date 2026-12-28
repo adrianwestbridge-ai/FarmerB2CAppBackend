@@ -26,6 +26,12 @@ const settingSchema = new mongoose.Schema({
   // Delivery partner earnings (kept separate from customer cash collections). 0 = not used.
   partnerEarningPerDelivery: { type: Number, default: 0, min: 0 },
 
+  // Refer & earn: reward (₹) credited to the referrer's wallet when the referred farmer's first order is delivered.
+  referralEnabled: { type: Boolean, default: true },
+  referralReward: { type: Number, default: 50, min: 0 },
+  // Farmers may spend their wallet balance as a discount at checkout.
+  walletRedeemEnabled: { type: Boolean, default: true },
+
   updatedBy: { type: String, default: null },
 }, {
   timestamps: true,

@@ -3,6 +3,8 @@ const ExcelJS = require('exceljs');
 const Farmer = require('../models/Farmer');
 const Partner = require('../models/Partner');
 const Admin = require('../models/Admin');
+const Referral = require('../models/Referral');
+const WalletTransaction = require('../models/WalletTransaction');
 const { farmerStats, emptyFarmerStats, partnerStats, emptyPartnerStats } = require('./userStats');
 
 const IST_OFFSET_MS = 330 * 60000;
@@ -89,7 +91,8 @@ const addSummarySheet = (wb, title, summary, meta) => {
   ]);
   section('Money', [
     ['Order value (all placed)', f.orderValue, true], ['Order value (excl. rejected/cancelled)', f.activeOrderValue, true],
-    ['Total MRP of those orders', f.mrpValue, true], ['Offer discounts given', f.discounts, true],
+    ['Total MRP of those orders', f.mrpValue, true], ['Discounts given (offers + deals)', f.discounts, true],
+    ['of which deal discounts by admins', f.dealDiscounts || 0, true], ['Paid from refer & earn wallets', f.walletUsed || 0, true],
     ['Completed sales (delivered)', f.completedSales, true], ['Delivery charges earned', f.deliveryCharges, true],
     ['Collected - Cash (COD)', f.collected.cod, true], ['Collected - Online', f.collected.online, true],
     ['Collected - Total', f.collected.total, true], ['Payments still pending', f.pendingPayments, true],
@@ -223,6 +226,31 @@ const buildWorkbook = async ({ query, includeAdmins, generatedBy }) => {
   addSheet(wb, 'Products', products.columns, products.rows);
   addSheet(wb, 'Offers', offers.columns, offers.rows);
   addSheet(wb, 'Activity log', activity.columns, activity.rows);
+
+  // Refer & earn: who referred whom, and every wallet movement (rewards, use on orders, payouts).
+  const created = {};
+  if (q.from) created.$gte = new Date(`${q.from}T00:00:00+05:30`);
+  if (q.to) created.$lte = new Date(`${q.to}T23:59:59.999+05:30`);
+  const inRange = q.from || q.to ? { createdAt: created } : {};
+  const [refRows, walletRows] = await Promise.all([
+    Referral.find(inRange).sort({ createdAt: -1 }).limit(20000).lean(),
+    WalletTransaction.find(inRange).sort({ createdAt: -1 }).limit(50000).lean(),
+  ]);
+  addSheet(wb, 'Referrals', [
+    { label: 'Joined on', value: 'createdAt' }, { label: 'Referred by', value: 'referrerName' }, { label: 'Referrer mobile', value: 'referrerPhone' },
+    { label: 'Code', value: 'code' }, { label: 'New farmer', value: 'referredName' }, { label: 'New farmer mobile', value: 'referredPhone' },
+    { label: 'Status', value: 'status' }, { label: 'Reward (INR)', value: 'rewardAmount' },
+    { label: 'First delivered order', value: 'qualifyingOrderNumber' }, { label: 'Reward earned on', value: 'earnedAt' },
+    { label: 'Cancel reason', value: 'cancelReason' },
+  ], refRows);
+  addSheet(wb, 'Wallet ledger', [
+    { label: 'Date', value: 'createdAt' }, { label: 'Entry', value: 'txnNumber' }, { label: 'Farmer', value: 'farmerName' },
+    { label: 'Mobile', value: 'farmerPhone' }, { label: 'Type', value: 'type' }, { label: 'In / out', value: 'direction' },
+    { label: 'Amount (INR)', value: 'amount' }, { label: 'Balance after (INR)', value: 'balanceAfter' },
+    { label: 'Order', value: 'orderNumber' }, { label: 'Referred farmer', value: 'referredName' },
+    { label: 'Paid by', value: 'payoutMethod' }, { label: 'Payout reference', value: 'payoutReference' },
+    { label: 'Note', value: 'note' }, { label: 'Done by', value: 'byName' },
+  ], walletRows);
   return wb;
 };
 

@@ -16,6 +16,8 @@ const Settlement = require('./models/Settlement');
 const PasswordResetRequest = require('./models/PasswordResetRequest');
 const Setting = require('./models/Setting');
 const { Counter } = require('./models/Counter');
+const Referral = require('./models/Referral');
+const WalletTransaction = require('./models/WalletTransaction');
 const { DEFAULT_PERMISSIONS } = require('./utils/permissions');
 
 // Hindi product names, in the same order as productsData below.
@@ -89,6 +91,8 @@ const seedData = async () => {
       PasswordResetRequest.deleteMany({}),
       Setting.deleteMany({}),
       Counter.deleteMany({}),
+      Referral.deleteMany({}),
+      WalletTransaction.deleteMany({}),
       // Audit logs are immutable through the model; a full dev reseed clears the raw collection.
       mongoose.connection.db.collection('auditlogs').deleteMany({}),
     ]);

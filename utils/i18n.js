@@ -116,6 +116,18 @@ const MESSAGES = {
 
     // Settings
     SETTINGS_INVALID: 'Invalid settings values.',
+
+    // Refer & earn, wallet, deal discount
+    REFERRAL_CODE_INVALID: 'This referral code is not valid. Check it with the farmer who shared it, or leave it empty.',
+    REFERRAL_DISABLED: 'Refer & earn is switched off right now. Please leave the referral code empty.',
+    REFERRAL_NOT_PENDING: 'Only a referral that is still waiting can be cancelled.',
+    WALLET_AMOUNT_INVALID: 'Please enter a valid amount.',
+    WALLET_INSUFFICIENT: 'Not enough money in the wallet (balance ₹{balance}).',
+    PAYOUT_METHOD_INVALID: 'Choose how the money was paid: cash, UPI or bank.',
+    PAYOUT_REFERENCE_REQUIRED: 'Please enter the UPI / bank transaction reference.',
+    DEAL_DISCOUNT_INVALID: 'Invalid deal discount. Enter ₹ or % (up to 100) for products of this order.',
+    DEAL_DISCOUNT_TOO_HIGH: 'The discount on {name} cannot be more than ₹{max}.',
+    DEAL_DISCOUNT_PAID: 'The farmer has already paid ₹{paid} online, so the order total cannot go below that.',
   },
   hi: {
     SERVER_ERROR: 'कुछ गलत हो गया। कृपया पुनः प्रयास करें।',
@@ -223,6 +235,17 @@ const MESSAGES = {
     SETTLEMENT_TRANSITION_INVALID: 'यह सेटलमेंट पहले से "{status}" है।',
 
     SETTINGS_INVALID: 'अमान्य सेटिंग्स मान।',
+
+    REFERRAL_CODE_INVALID: 'यह रेफ़रल कोड सही नहीं है। कोड भेजने वाले किसान से जाँच लें, या इसे खाली छोड़ दें।',
+    REFERRAL_DISABLED: 'रेफ़र करें और कमाएँ अभी बंद है। कृपया रेफ़रल कोड खाली छोड़ दें।',
+    REFERRAL_NOT_PENDING: 'केवल प्रतीक्षा वाला रेफ़रल ही रद्द किया जा सकता है।',
+    WALLET_AMOUNT_INVALID: 'कृपया सही राशि दर्ज करें।',
+    WALLET_INSUFFICIENT: 'वॉलेट में पर्याप्त पैसे नहीं हैं (बैलेंस ₹{balance})।',
+    PAYOUT_METHOD_INVALID: 'चुनें कि पैसा कैसे दिया गया: नकद, UPI या बैंक।',
+    PAYOUT_REFERENCE_REQUIRED: 'कृपया UPI / बैंक ट्रांज़ैक्शन रेफ़रेंस दर्ज करें।',
+    DEAL_DISCOUNT_INVALID: 'डील छूट सही नहीं है। इस ऑर्डर के उत्पादों के लिए ₹ या % (100 तक) दर्ज करें।',
+    DEAL_DISCOUNT_TOO_HIGH: '{name} पर छूट ₹{max} से अधिक नहीं हो सकती।',
+    DEAL_DISCOUNT_PAID: 'किसान ऑनलाइन ₹{paid} पहले ही दे चुका है, इसलिए ऑर्डर कुल इससे कम नहीं हो सकता।',
   },
 };
 
