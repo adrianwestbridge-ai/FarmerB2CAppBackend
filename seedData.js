@@ -955,7 +955,7 @@ const seedData = async () => {
       // Demo QR for the demo UPI ID above; the Super Admin uploads the real one in Business settings.
       // The business's own payment QR (seed-assets/payment-qr.png).
       upiQrImage: require('./utils/settings').DEFAULT_QR,
-      helplineNumber: '8305707892',
+      helplineNumber: '8223938620',
       paymentInstructions: 'Scan the QR and pay the full amount or a part, then enter the amount paid and the 12-digit UTR. Anything left is collected in cash on delivery.',
       paymentInstructionsHi: 'QR स्कैन करके पूरी राशि या उसका कुछ हिस्सा दें, फिर भुगतान की गई राशि और 12 अंकों का UTR दर्ज करें। बाकी राशि डिलीवरी पर नकद ली जाएगी।',
     });

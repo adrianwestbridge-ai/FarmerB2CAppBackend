@@ -8,7 +8,7 @@ const router = express.Router();
 
 const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// 8305707892 / +918305707892 → +91 83057 07892 (other numbers are shown as entered).
+// 8223938620 / +918223938620 → +91 82239 38620 (other numbers are shown as entered).
 const formatPhone = (raw) => {
   const p = String(raw || '').replace(/[^\d+]/g, '');
   const m = p.match(/^(?:\+?91)?([6-9]\d{9})$/);
