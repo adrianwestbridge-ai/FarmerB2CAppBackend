@@ -127,6 +127,7 @@ const MESSAGES = {
     PAYOUT_REFERENCE_REQUIRED: 'Please enter the UPI / bank transaction reference.',
     DEAL_DISCOUNT_INVALID: 'Invalid deal discount. Enter ₹ or % (up to 100) for products of this order.',
     DEAL_DISCOUNT_TOO_HIGH: 'The discount on {name} cannot be more than ₹{max}.',
+    DEAL_DISCOUNT_BILL_TOO_HIGH: 'The discount on the bill cannot be more than ₹{max} (the items total).',
     DEAL_DISCOUNT_PAID: 'The farmer has already paid ₹{paid} online, so the order total cannot go below that.',
   },
   hi: {
@@ -245,6 +246,7 @@ const MESSAGES = {
     PAYOUT_REFERENCE_REQUIRED: 'कृपया UPI / बैंक ट्रांज़ैक्शन रेफ़रेंस दर्ज करें।',
     DEAL_DISCOUNT_INVALID: 'डील छूट सही नहीं है। इस ऑर्डर के उत्पादों के लिए ₹ या % (100 तक) दर्ज करें।',
     DEAL_DISCOUNT_TOO_HIGH: '{name} पर छूट ₹{max} से अधिक नहीं हो सकती।',
+    DEAL_DISCOUNT_BILL_TOO_HIGH: 'बिल पर छूट ₹{max} (उत्पादों का कुल) से अधिक नहीं हो सकती।',
     DEAL_DISCOUNT_PAID: 'किसान ऑनलाइन ₹{paid} पहले ही दे चुका है, इसलिए ऑर्डर कुल इससे कम नहीं हो सकता।',
   },
 };

@@ -1402,6 +1402,36 @@ async function login(identifier, password) {
     assert.ok(s.financial.dealDiscounts >= d.dealDiscount);
   });
 
+  await step('admin gives one deal discount on the whole bill (₹ or %); it is spread over the lines', async () => {
+    const o = await placeCod(ref.b.token, [{ productId: ctx.npk._id, quantity: 3 }, { productId: ctx.basmati._id, quantity: 1 }]);
+    const bases = o.items.map((i) => money(i.lineSubtotal - i.lineDiscount));
+    const itemsTotal = money(bases.reduce((s, b) => s + b, 0));
+    const path = `/orders/${o._id}/deal-discount`;
+    let r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { bill: { type: 'AMOUNT', value: itemsTotal + 1 }, reason: 'Deal' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'DEAL_DISCOUNT_BILL_TOO_HIGH');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { bill: { type: 'PERCENT', value: 101 }, reason: 'Deal' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'DEAL_DISCOUNT_INVALID');
+    // ₹333.33 off the bill: the lines add up to exactly that, each by its share.
+    const off = Math.min(333.33, money(itemsTotal - 1));
+    let d = expectStatus(await call('PATCH', path, { token: ctx.opsAdmin.token, body: { bill: { type: 'AMOUNT', value: off }, reason: 'Total bill deal on call' } }), 200).data;
+    assert.equal(d.dealScope, 'BILL'); assert.equal(d.dealBillType, 'AMOUNT'); assert.equal(d.dealBillValue, off);
+    assert.equal(d.dealDiscount, off);
+    assert.equal(money(d.items.reduce((s, i) => s + i.dealDiscount, 0)), off);
+    assert.equal(d.totalAmount, money(o.totalAmount - off));
+    assert.equal(d.expectedCollection, d.totalAmount);
+    d.items.forEach((i, k) => { assert.ok(i.dealDiscount > 0 && i.dealDiscount <= bases[k]); assert.equal(i.lineTotal, money(bases[k] - i.dealDiscount)); });
+    // 5% on the bill.
+    d = expectStatus(await call('PATCH', path, { token: ctx.superAdmin.token, body: { bill: { type: 'PERCENT', value: 5 }, reason: 'Changed to 5%' } }), 200).data;
+    assert.equal(d.dealScope, 'BILL'); assert.equal(d.dealBillType, 'PERCENT');
+    assert.equal(d.dealDiscount, money(d.items.reduce((s, i) => s + i.dealDiscount, 0)));
+    d.items.forEach((i, k) => assert.ok(Math.abs(i.dealDiscount - bases[k] * 0.05) <= 0.01));
+    assert.equal(d.dealHistory.length, 2); assert.equal(d.dealHistory[1].scope, 'BILL');
+    // 0 removes it.
+    d = expectStatus(await call('PATCH', path, { token: ctx.opsAdmin.token, body: { bill: { type: 'AMOUNT', value: 0 }, reason: 'Removed' } }), 200).data;
+    assert.equal(d.dealDiscount, 0); assert.equal(d.dealScope, ''); assert.equal(d.totalAmount, o.totalAmount);
+    expectStatus(await call('PATCH', `/orders/${o._id}/cancel`, { token: ref.b.token, body: { reason: 'test done' } }), 200);
+  });
+
   await step('deal discount cannot go below money already paid online; wallet excess goes back', async () => {
     // Wallet order: Asha has ₹35. A big deal leaves less to pay than the wallet covered → excess returned.
     const items = [{ productId: ctx.npk._id, quantity: 1 }];

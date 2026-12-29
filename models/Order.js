@@ -50,6 +50,7 @@ const dealEventSchema = new mongoose.Schema({
   byId: { type: String, default: null },
   byRole: { type: String, default: '' },
   byName: { type: String, default: '' },
+  scope: { type: String, default: '' },             // LINES (per product) | BILL (whole bill) | '' (removed)
   fromDealDiscount: { type: Number, default: 0 },
   toDealDiscount: { type: Number, default: 0 },
   fromTotal: { type: Number, default: 0 },
@@ -135,6 +136,10 @@ const orderSchema = new mongoose.Schema({
   discount: { type: Number, default: 0 },          // offer discounts + deal discounts
   dealDiscount: { type: Number, default: 0 },      // the deal part of `discount`
   dealDiscountReason: { type: String, default: '' },
+  // How the deal was given: per product line, or one figure on the whole bill (spread over the lines).
+  dealScope: { type: String, enum: ['', 'LINES', 'BILL'], default: '' },
+  dealBillType: { type: String, enum: ['', 'AMOUNT', 'PERCENT'], default: '' },
+  dealBillValue: { type: Number, default: 0 },
   dealHistory: { type: [dealEventSchema], default: [] },
   deliveryCharge: { type: Number, default: 0 },
   // Wallet money (refer & earn) the farmer used on this order; returned to the wallet if the order ends without delivery.

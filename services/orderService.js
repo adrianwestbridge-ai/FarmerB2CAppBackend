@@ -542,19 +542,53 @@ const releaseOrdersOfPartner = async (req, partner, reason) => {
 const DEAL_STATUSES = ['PENDING_APPROVAL', 'APPROVED', 'ASSIGNED'];
 
 /**
- * Admin gives a discount the farmer was promised on the phone, per product line:
- *   { lines: [{ productId, type: 'AMOUNT' | 'PERCENT', value }], reason }
- * AMOUNT = ₹ off the whole line, PERCENT = % of the line after any offer. value 0 removes it.
- * Lines not listed keep their current deal. The delivery charge never changes.
+ * Spread one discount on the whole bill over the product lines, so GST, settlement and
+ * product reports stay right: PERCENT = the same % on every line, AMOUNT = ₹ split by each
+ * line's value (after offers), paise left over from rounding go on the biggest line.
+ */
+const billToLines = (order, bill) => {
+  const type = String((bill && bill.type) || 'AMOUNT').toUpperCase();
+  const value = Number(bill && bill.value);
+  if (!['AMOUNT', 'PERCENT'].includes(type) || !Number.isFinite(value) || value < 0 || (type === 'PERCENT' && value > 100)) {
+    throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+  }
+  const bases = order.items.map((i) => ({ productId: String(i.productId), base: toMoney(i.lineSubtotal - (i.lineDiscount || 0)) }));
+  if (type === 'PERCENT') return bases.map((b) => ({ productId: b.productId, type, value }));
+
+  const total = toMoney(bases.reduce((s, b) => s + b.base, 0));
+  const amount = toMoney(value);
+  if (amount > total) throw new AppError(400, 'DEAL_DISCOUNT_BILL_TOO_HIGH', { max: total });
+  const shares = bases.map((b) => (total > 0 ? Math.floor((amount * b.base * 100) / total) / 100 : 0));
+  let left = toMoney(amount - shares.reduce((s, x) => s + x, 0));
+  // Rounding remainder: biggest lines first, never beyond a line's own value.
+  [...bases.keys()].sort((a, b) => bases[b].base - bases[a].base).forEach((k) => {
+    if (left <= 0) return;
+    const room = toMoney(bases[k].base - shares[k]);
+    const add = toMoney(Math.min(room, left));
+    shares[k] = toMoney(shares[k] + add);
+    left = toMoney(left - add);
+  });
+  return bases.map((b, k) => ({ productId: b.productId, type: 'AMOUNT', value: shares[k] }));
+};
+
+/**
+ * Admin gives a discount the farmer was promised on the phone, either
+ *   per product line: { lines: [{ productId, type: 'AMOUNT' | 'PERCENT', value }], reason }
+ *   or on the whole bill: { bill: { type: 'AMOUNT' | 'PERCENT', value }, reason }
+ * AMOUNT = ₹ off, PERCENT = % of the items after any offer. value 0 removes it.
+ * Per line: lines not listed keep their current deal. Whole bill: replaces every line's deal.
+ * The delivery charge never changes.
  */
 const setDealDiscount = async (req, id, body = {}) => {
   const reason = requireReason(body.reason);
   const order = await loadOrder(id);
   assertStatus(order, DEAL_STATUSES);
-  if (!Array.isArray(body.lines) || body.lines.length === 0) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+  const isBill = !!body.bill && !body.lines;
+  const lines = isBill ? billToLines(order, body.bill) : body.lines;
+  if (!Array.isArray(lines) || lines.length === 0) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
 
   const wanted = new Map();
-  body.lines.forEach((l) => {
+  lines.forEach((l) => {
     const type = String((l && l.type) || 'AMOUNT').toUpperCase();
     const value = Number(l && l.value);
     if (!['AMOUNT', 'PERCENT'].includes(type) || !Number.isFinite(value) || value < 0 || (type === 'PERCENT' && value > 100)) {
@@ -597,7 +631,11 @@ const setDealDiscount = async (req, id, body = {}) => {
   order.walletUsed = walletUsed;
   order.totalAmount = totalAmount;
   order.dealDiscountReason = dealDiscount > 0 ? reason : '';
-  order.dealHistory.push({ at: new Date(), ...actorOf(req), fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, reason });
+  const scope = dealDiscount > 0 ? (isBill ? 'BILL' : 'LINES') : '';
+  order.dealScope = scope;
+  order.dealBillType = scope === 'BILL' ? String(body.bill.type || 'AMOUNT').toUpperCase() : '';
+  order.dealBillValue = scope === 'BILL' ? toMoney(Number(body.bill.value)) : 0;
+  order.dealHistory.push({ at: new Date(), ...actorOf(req), scope, fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, reason });
   payments.recomputePayment(order, req, `Deal discount ₹${dealDiscount}: total ₹${fromTotal} → ₹${totalAmount}`);
   await saveOrder(order);
 
@@ -607,7 +645,7 @@ const setDealDiscount = async (req, id, body = {}) => {
   }
   await auditOrder(req, order, 'ORDER_DEAL_DISCOUNT', {
     reason,
-    metadata: { fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, walletReturned: walletExcess },
+    metadata: { scope, fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, walletReturned: walletExcess },
   });
   return order;
 };
