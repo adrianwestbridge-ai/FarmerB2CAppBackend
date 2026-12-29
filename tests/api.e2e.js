@@ -1451,6 +1451,95 @@ async function login(identifier, password) {
     assert.equal((await walletOf(ref.a.token)).walletBalance, 35);
   });
 
+  const stockOf = async (id) => expectStatus(await call('GET', `/products/${id}`), 200).data.quantityAvailable;
+  const lineOf = (o, id) => o.items.find((i) => String(i.productId) === String(id));
+  const itemsBase = (o) => money(o.items.reduce((s, i) => s + i.lineSubtotal - i.lineDiscount, 0));
+
+  await step('admin adds / removes products of an order before a partner has it; stock, totals and the bill deal follow', async () => {
+    const o = await placeCod(ctx.farmer.token, [{ productId: ctx.npk._id, quantity: 2 }]);
+    const path = `/orders/${o._id}/items`;
+    const npk0 = await stockOf(ctx.npk._id);
+    const bas0 = await stockOf(ctx.basmati._id);
+    const unit = lineOf(o, ctx.npk._id).unitPrice;
+    // Only order staff, with a reason.
+    expectStatus(await call('PATCH', path, { token: ctx.farmer.token, body: { items: [{ productId: ctx.npk._id, quantity: 3 }], reason: 'More' } }), 403);
+    expectStatus(await call('PATCH', path, { token: ctx.partnerA.token, body: { items: [{ productId: ctx.npk._id, quantity: 3 }], reason: 'More' } }), 403);
+    let r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 3 }] } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'ORDER_REASON_REQUIRED');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 0 }], reason: 'All gone' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'ORDER_ITEMS_EMPTY');
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 2 }], reason: 'Same' } });
+    expectStatus(r, 400); assert.equal(r.body.code, 'ORDER_ITEMS_UNCHANGED');
+
+    // NPK 2 → 3 and Basmati added.
+    let d = expectStatus(await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 3 }, { productId: ctx.basmati._id, quantity: 1 }], reason: 'Farmer wants more on call' } }), 200).data;
+    assert.equal(d.items.length, 2);
+    assert.equal(lineOf(d, ctx.npk._id).quantity, 3);
+    assert.equal(lineOf(d, ctx.npk._id).unitPrice, unit, 'kept line keeps its price');
+    assert.ok(lineOf(d, ctx.basmati._id));
+    assert.equal(await stockOf(ctx.npk._id), npk0 - 1);
+    assert.equal(await stockOf(ctx.basmati._id), bas0 - 1);
+    assert.equal(d.totalAmount, money(itemsBase(d) + d.deliveryCharge));
+    assert.equal(d.expectedCollection, d.totalAmount);
+    assert.equal(d.itemHistory.length, 1); assert.equal(d.itemHistory[0].changes.length, 2);
+
+    // 20% on the whole bill, then remove Basmati: still 20% of what is left, Basmati stock back.
+    d = expectStatus(await call('PATCH', `/orders/${o._id}/deal-discount`, { token: ctx.opsAdmin.token, body: { bill: { type: 'PERCENT', value: 20 }, reason: '20% deal' } }), 200).data;
+    d = expectStatus(await call('PATCH', path, { token: ctx.superAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 3 }], reason: 'Basmati not needed' } }), 200).data;
+    assert.equal(d.items.length, 1);
+    assert.equal(d.dealScope, 'BILL'); assert.equal(d.dealBillType, 'PERCENT');
+    assert.ok(Math.abs(d.dealDiscount - itemsBase(d) * 0.2) <= 0.01);
+    assert.equal(d.totalAmount, money(itemsBase(d) - d.dealDiscount + d.deliveryCharge));
+    assert.equal(await stockOf(ctx.basmati._id), bas0);
+    // Farmer sees the new products but not who changed them.
+    const fv = expectStatus(await call('GET', `/orders/${o._id}`, { token: ctx.farmer.token }), 200).data;
+    assert.equal(fv.items.length, 1); assert.equal(fv.totalAmount, d.totalAmount); assert.equal(fv.itemHistory, undefined);
+
+    // Still editable once approved; closed once a partner has it.
+    await approve(o._id);
+    expectStatus(await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 2 }], reason: 'One less' } }), 200);
+    expectStatus(await call('PUT', '/auth/me', { token: ctx.partnerA.token, body: { online: true } }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/accept`, { token: ctx.partnerA.token }), 200);
+    r = await call('PATCH', path, { token: ctx.opsAdmin.token, body: { items: [{ productId: ctx.npk._id, quantity: 5 }], reason: 'Too late' } });
+    expectStatus(r, 409); assert.equal(r.body.code, 'ORDER_EDIT_CLOSED');
+    expectStatus(await call('PATCH', `/orders/${o._id}/release`, { token: ctx.opsAdmin.token, body: { reason: 'test done' } }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/cancel`, { token: ctx.opsAdmin.token, body: { reason: 'test done' } }), 200);
+    assert.equal(await stockOf(ctx.npk._id), npk0 + 2, 'all stock back after cancel');
+  });
+
+  await step('admin places a phone order for a farmer (existing or new): COD, approved straight away, deal applied, deliverable', async () => {
+    const farmerId = ctx.farmer.data._id;
+    const items = [{ productId: ctx.npk._id, quantity: 2 }, { productId: ctx.basmati._id, quantity: 1 }];
+    expectStatus(await call('POST', '/orders/admin', { token: ctx.farmer.token, body: { farmerId, items } }), 403);
+    expectStatus(await call('POST', '/orders/admin', { token: ctx.partnerA.token, body: { farmerId, items } }), 403);
+    expectStatus(await call('POST', '/orders/admin', { token: ctx.opsAdmin.token, body: { farmerId: '64b000000000000000000000', items } }), 404);
+
+    const o = expectStatus(await call('POST', '/orders/admin', { token: ctx.opsAdmin.token, body: { farmerId, items, deal: { type: 'PERCENT', value: 20 }, note: 'Ordered on phone, 20% agreed' } }), 201).data;
+    assert.equal(o.status, 'APPROVED'); assert.equal(o.paymentMethod, 'COD');
+    assert.equal(o.placedByAdmin, true); assert.equal(o.walletUsed, 0);
+    assert.equal(o.dealScope, 'BILL');
+    assert.ok(Math.abs(o.dealDiscount - itemsBase(o) * 0.2) <= 0.01);
+    assert.equal(o.totalAmount, money(itemsBase(o) - o.dealDiscount + o.deliveryCharge));
+    assert.ok(o.deliveryAddress.length > 3, 'farmer address used');
+    // The farmer sees it in their list, without staff details.
+    const mine = expectStatus(await call('GET', '/orders', { token: ctx.farmer.token }), 200).data;
+    const seen = mine.find((x) => x._id === o._id);
+    assert.ok(seen); assert.equal(seen.placedByName, undefined);
+    // A partner picks it from the pool and delivers it for the discounted amount.
+    expectStatus(await call('PUT', '/auth/me', { token: ctx.partnerA.token, body: { online: true } }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/accept`, { token: ctx.partnerA.token }), 200);
+    expectStatus(await call('PATCH', `/orders/${o._id}/pickup`, { token: ctx.partnerA.token }), 200);
+    const done = expectStatus(await call('PATCH', `/orders/${o._id}/deliver`, { token: ctx.partnerA.token, body: { amountCollected: o.totalAmount } }), 200).data;
+    assert.equal(done.paymentStatus, 'PAID');
+
+    // New farmer created by the admin, then a phone order for them.
+    const p = phone();
+    const nf = expectStatus(await call('POST', '/farmers', { token: ctx.opsAdmin.token, body: { phoneNumber: p, username: `ph_${rnd()}`, name: 'Phone Farmer', password: 'temp1234', confirmPassword: 'temp1234', village: 'Rampur' } }), 201).data;
+    const o2 = expectStatus(await call('POST', '/orders/admin', { token: ctx.opsAdmin.token, body: { farmerId: nf._id, items: [{ productId: ctx.npk._id, quantity: 1 }], deliveryAddress: 'Near temple, Rampur' } }), 201).data;
+    assert.equal(o2.farmerPhone, p); assert.equal(o2.dealDiscount || 0, 0); assert.equal(o2.status, 'APPROVED');
+    expectStatus(await call('PATCH', `/orders/${o2._id}/cancel`, { token: ctx.opsAdmin.token, body: { reason: 'test done' } }), 200);
+  });
+
   await step('deal discount is refused when it would drop the total below a QR payment already made', async () => {
     const items = [{ productId: ctx.npk._id, quantity: 1 }];
     const q = expectStatus(await call('POST', '/orders/quote', { token: ref.b.token, body: { items } }), 200).data;

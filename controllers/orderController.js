@@ -34,6 +34,10 @@ const serializeOrder = (order, userType) => {
     delete o.cancelledBy;
     delete o.settlementId;
     delete o.dealHistory;
+    delete o.itemHistory;
+    delete o.placedById;
+    delete o.placedByName;
+    delete o.adminNote;
     o.statusHistory = (o.statusHistory || []).map(stripActor);
     o.paymentHistory = (o.paymentHistory || []).map(stripActor);
   } else if (userType === 'partner') {
@@ -43,6 +47,7 @@ const serializeOrder = (order, userType) => {
     delete o.refundedBy;
     delete o.cancelledBy;
     delete o.dealHistory;
+    delete o.itemHistory;
     o.paymentHistory = (o.paymentHistory || []).map(stripActor);
   }
   return o;
@@ -236,6 +241,11 @@ exports.releaseOrder = respond(svc.adminRelease);
 exports.verifyPayment = respond(svc.verifyPayment);
 exports.recordRefund = respond(svc.recordRefund);
 exports.setDealDiscount = respond(svc.setDealDiscount);
+exports.editOrderItems = respond(svc.editOrderItems);
+exports.adminPlaceOrder = async (req, res) => {
+  const order = await svc.adminPlaceOrder(req, req.body || {});
+  res.status(201).json({ success: true, data: serializeOrder(order, req.userType) });
+};
 const respondEntry = (fn) => async (req, res) => {
   const order = await fn(req, req.params.id, req.params.entryId, req.body || {});
   res.status(200).json({ success: true, data: serializeOrder(order, req.userType) });

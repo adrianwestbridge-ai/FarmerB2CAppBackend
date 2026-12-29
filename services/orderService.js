@@ -8,7 +8,7 @@ const { AppError } = require('../utils/i18n');
 const { audit, actorRoleOf } = require('../utils/audit');
 const { getSettings } = require('../utils/settings');
 const { cleanText, cleanImage, toMoney, requireValidId } = require('../utils/validators');
-const { priceCart } = require('./pricingService');
+const { priceCart, deliveryChargeFor } = require('./pricingService');
 const payments = require('./paymentService');
 const wallet = require('./walletService');
 const referrals = require('./referralService');
@@ -579,14 +579,8 @@ const billToLines = (order, bill) => {
  * Per line: lines not listed keep their current deal. Whole bill: replaces every line's deal.
  * The delivery charge never changes.
  */
-const setDealDiscount = async (req, id, body = {}) => {
-  const reason = requireReason(body.reason);
-  const order = await loadOrder(id);
-  assertStatus(order, DEAL_STATUSES);
-  const isBill = !!body.bill && !body.lines;
-  const lines = isBill ? billToLines(order, body.bill) : body.lines;
-  if (!Array.isArray(lines) || lines.length === 0) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
-
+/** Validate deal lines and write them on the order's items (throws DEAL_DISCOUNT_TOO_HIGH per line). */
+const applyDealLines = (order, lines) => {
   const wanted = new Map();
   lines.forEach((l) => {
     const type = String((l && l.type) || 'AMOUNT').toUpperCase();
@@ -599,9 +593,6 @@ const setDealDiscount = async (req, id, body = {}) => {
   const ids = new Set(order.items.map((i) => String(i.productId)));
   if ([...wanted.keys()].some((pid) => !ids.has(pid))) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
 
-  const fromDeal = toMoney(order.dealDiscount || 0);
-  const fromTotal = toMoney(order.totalAmount);
-
   order.items.forEach((item) => {
     const want = wanted.get(String(item.productId));
     if (!want) return;
@@ -613,39 +604,289 @@ const setDealDiscount = async (req, id, body = {}) => {
     item.dealDiscount = amount;
     item.lineTotal = toMoney(base - amount);
   });
+};
 
+/**
+ * One place that turns the order's lines into its totals (subtotal, offer + deal discount,
+ * wallet, delivery, total). Wallet money can never be more than the items cost: the excess
+ * is returned (the caller credits it after saving). Money already paid / reported by QR must
+ * still fit in the new total.
+ */
+const recomputeOrderTotals = (order) => {
+  const subtotal = toMoney(order.items.reduce((s, i) => s + (i.lineSubtotal || 0), 0));
+  const mrpTotal = toMoney(order.items.reduce((s, i) => s + (i.lineMrpTotal || i.lineSubtotal || 0), 0));
   const offerDiscount = toMoney(order.items.reduce((s, i) => s + (i.lineDiscount || 0), 0));
   const dealDiscount = toMoney(order.items.reduce((s, i) => s + (i.dealDiscount || 0), 0));
-  const itemsTotal = toMoney(order.subtotal - offerDiscount - dealDiscount);
-  // Wallet money can never be more than the items now cost; the rest goes back to the wallet.
+  const itemsTotal = toMoney(subtotal - offerDiscount - dealDiscount);
   const walletExcess = toMoney(Math.max(0, (order.walletUsed || 0) - itemsTotal));
   const walletUsed = toMoney((order.walletUsed || 0) - walletExcess);
   const totalAmount = toMoney(itemsTotal - walletUsed + (order.deliveryCharge || 0));
 
-  // Money the farmer already paid (or reported) by QR must still fit in the new total.
   const alreadyIn = toMoney((order.amountPaidOnline || 0) + (order.amountPendingOnline || 0));
   if (totalAmount < alreadyIn) throw new AppError(400, 'DEAL_DISCOUNT_PAID', { paid: alreadyIn });
 
+  order.subtotal = subtotal;
+  order.mrpTotal = mrpTotal;
   order.dealDiscount = dealDiscount;
   order.discount = toMoney(offerDiscount + dealDiscount);
   order.walletUsed = walletUsed;
   order.totalAmount = totalAmount;
-  order.dealDiscountReason = dealDiscount > 0 ? reason : '';
-  const scope = dealDiscount > 0 ? (isBill ? 'BILL' : 'LINES') : '';
+  return walletExcess;
+};
+
+const returnWalletExcess = async (req, order, amount, why) => {
+  if (!(amount > 0)) return;
+  await wallet.credit(req, order.farmerId, amount, { type: 'ORDER_REFUND', orderId: order._id, orderNumber: order.orderNumber, note: `${why} on ${order.orderNumber}: unused wallet money returned` })
+    .catch((e) => console.error('[wallet] refund failed:', e.message));
+};
+
+/** Write a deal (lines or whole bill) on the order in memory; returns the scope it ended with. */
+const writeDeal = (order, { lines, bill }, reason) => {
+  const isBill = !!bill && !lines;
+  const dealLines = isBill ? billToLines(order, bill) : lines;
+  if (!Array.isArray(dealLines) || dealLines.length === 0) throw new AppError(400, 'DEAL_DISCOUNT_INVALID');
+  applyDealLines(order, dealLines);
+  const dealNow = toMoney(order.items.reduce((s, i) => s + (i.dealDiscount || 0), 0));
+  const scope = dealNow > 0 ? (isBill ? 'BILL' : 'LINES') : '';
   order.dealScope = scope;
-  order.dealBillType = scope === 'BILL' ? String(body.bill.type || 'AMOUNT').toUpperCase() : '';
-  order.dealBillValue = scope === 'BILL' ? toMoney(Number(body.bill.value)) : 0;
+  order.dealBillType = scope === 'BILL' ? String(bill.type || 'AMOUNT').toUpperCase() : '';
+  order.dealBillValue = scope === 'BILL' ? toMoney(Number(bill.value)) : 0;
+  order.dealDiscountReason = dealNow > 0 ? reason : '';
+  return scope;
+};
+
+/**
+ * Admin gives a discount the farmer was promised on the phone, either
+ *   per product line: { lines: [{ productId, type: 'AMOUNT' | 'PERCENT', value }], reason }
+ *   or on the whole bill: { bill: { type: 'AMOUNT' | 'PERCENT', value }, reason }
+ * AMOUNT = ₹ off, PERCENT = % of the items after any offer. value 0 removes it.
+ * Per line: lines not listed keep their current deal. Whole bill: replaces every line's deal.
+ * The delivery charge never changes.
+ */
+const setDealDiscount = async (req, id, body = {}) => {
+  const reason = requireReason(body.reason);
+  const order = await loadOrder(id);
+  assertStatus(order, DEAL_STATUSES);
+
+  const fromDeal = toMoney(order.dealDiscount || 0);
+  const fromTotal = toMoney(order.totalAmount);
+  const scope = writeDeal(order, { lines: body.lines, bill: body.bill }, reason);
+  const walletExcess = recomputeOrderTotals(order);
+  const dealDiscount = order.dealDiscount;
+  const totalAmount = order.totalAmount;
+
   order.dealHistory.push({ at: new Date(), ...actorOf(req), scope, fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, reason });
   payments.recomputePayment(order, req, `Deal discount ₹${dealDiscount}: total ₹${fromTotal} → ₹${totalAmount}`);
   await saveOrder(order);
 
-  if (walletExcess > 0) {
-    await wallet.credit(req, order.farmerId, walletExcess, { type: 'ORDER_REFUND', orderId: order._id, orderNumber: order.orderNumber, note: `Deal discount on ${order.orderNumber}: unused wallet money returned` })
-      .catch((e) => console.error('[wallet] deal refund failed:', e.message));
-  }
+  await returnWalletExcess(req, order, walletExcess, 'Deal discount');
   await auditOrder(req, order, 'ORDER_DEAL_DISCOUNT', {
     reason,
     metadata: { scope, fromDealDiscount: fromDeal, toDealDiscount: dealDiscount, fromTotal, toTotal: totalAmount, walletReturned: walletExcess },
+  });
+  return order;
+};
+
+// ─── Admin: change the products of an order ──────────────────────────────────
+
+// Until a delivery partner has the order.
+const EDIT_STATUSES = ['PENDING_APPROVAL', 'APPROVED'];
+
+/** [{ productId, quantity }] → Map(productId → quantity); quantity 0 = remove. */
+const wantedQuantities = (items) => {
+  if (!Array.isArray(items)) throw new AppError(400, 'ORDER_ITEMS_EMPTY');
+  const want = new Map();
+  items.forEach((it) => {
+    const pid = String((it && it.productId) || '');
+    const qty = Math.floor(Number(it && it.quantity));
+    requireValidId(pid);
+    if (!Number.isFinite(qty) || qty < 0) throw new AppError(400, 'CART_QTY_INVALID');
+    want.set(pid, (want.get(pid) || 0) + qty);
+  });
+  if (![...want.values()].some((q) => q > 0)) throw new AppError(400, 'ORDER_ITEMS_EMPTY');
+  return want;
+};
+
+/** Re-apply the order's deal to its (changed) lines: whole bill again, or each line's own deal capped. */
+const reapplyDeal = (order) => {
+  if (order.dealScope === 'BILL') {
+    const base = toMoney(order.items.reduce((s, i) => s + i.lineSubtotal - (i.lineDiscount || 0), 0));
+    const value = order.dealBillType === 'PERCENT' ? order.dealBillValue : Math.min(order.dealBillValue || 0, base);
+    order.items.forEach((i) => { i.dealDiscount = 0; i.dealDiscountType = ''; i.dealDiscountValue = 0; });
+    applyDealLines(order, billToLines(order, { type: order.dealBillType || 'AMOUNT', value }));
+    order.dealBillValue = toMoney(value);
+    return;
+  }
+  order.items.forEach((item) => {
+    const base = toMoney(item.lineSubtotal - (item.lineDiscount || 0));
+    let deal = 0;
+    if (item.dealDiscountType === 'PERCENT') deal = toMoney((base * (item.dealDiscountValue || 0)) / 100);
+    else if (item.dealDiscountType === 'AMOUNT') deal = Math.min(toMoney(item.dealDiscountValue || item.dealDiscount || 0), base);
+    if (item.dealDiscountType === 'AMOUNT') item.dealDiscountValue = deal;
+    item.dealDiscount = deal;
+    if (!(deal > 0)) { item.dealDiscountType = ''; item.dealDiscountValue = 0; }
+    item.lineTotal = toMoney(base - deal);
+  });
+  if (!order.items.some((i) => (i.dealDiscount || 0) > 0)) { order.dealScope = ''; order.dealDiscountReason = ''; }
+};
+
+/**
+ * Admin adds / removes products or changes quantities before a delivery partner has the order:
+ *   { items: [{ productId, quantity }], reason }  — the full new list; quantity 0 or left out = removed.
+ * Lines already in the order keep the price and offer the farmer was told; new products get
+ * today's price and offer. Stock follows the change. The deal (whole bill or per line) is applied
+ * again to the new lines, and the delivery charge follows the free-delivery rule.
+ */
+const editOrderItems = async (req, id, body = {}) => {
+  const reason = requireReason(body.reason);
+  const order = await loadOrder(id);
+  if (!EDIT_STATUSES.includes(order.status)) throw new AppError(409, 'ORDER_EDIT_CLOSED');
+  const want = wantedQuantities(body.items);
+
+  const current = new Map(order.items.map((i) => [String(i.productId), i]));
+  const added = [...want.entries()].filter(([pid, q]) => q > 0 && !current.has(pid));
+  const priced = added.length ? await priceCart(added.map(([productId, quantity]) => ({ productId, quantity })), { strict: true }) : { items: [] };
+
+  // Stock: take more for increases / new lines, give back decreases / removed lines.
+  const take = [];
+  const give = [];
+  const changes = [];
+  order.items.forEach((item) => {
+    const pid = String(item.productId);
+    const to = want.get(pid) || 0;
+    if (to === item.quantity) return;
+    if (to > item.quantity) take.push({ productId: item.productId, productName: item.productName, quantity: to - item.quantity });
+    else give.push({ productId: item.productId, quantity: item.quantity - to });
+    changes.push({ productId: pid, productName: item.productName, fromQty: item.quantity, toQty: to });
+  });
+  priced.items.forEach((l) => {
+    take.push({ productId: l.productId, productName: l.productName, quantity: l.quantity });
+    changes.push({ productId: String(l.productId), productName: l.productName, fromQty: 0, toQty: l.quantity });
+  });
+  if (changes.length === 0) throw new AppError(400, 'ORDER_ITEMS_UNCHANGED');
+
+  const fromTotal = toMoney(order.totalAmount);
+  const settings = await getSettings();
+
+  // New line list: kept lines at their old price (offer per unit kept), then the new products.
+  const lines = [];
+  order.items.forEach((item) => {
+    const to = want.get(String(item.productId)) || 0;
+    if (to <= 0) return;
+    const line = typeof item.toObject === 'function' ? item.toObject() : { ...item };
+    if (to !== line.quantity) {
+      const perUnit = line.quantity > 0 ? (line.lineDiscount || 0) / line.quantity : 0;
+      line.quantity = to;
+      line.lineSubtotal = toMoney(line.unitPrice * to);
+      line.lineMrpTotal = toMoney((line.mrp || line.unitPrice) * to);
+      line.lineDiscount = toMoney(perUnit * to);
+    }
+    lines.push(line);
+  });
+  priced.items.forEach(({ availableStock, ...line }) => lines.push({ ...line, dealDiscount: 0, dealDiscountType: '', dealDiscountValue: 0 }));
+  order.items = lines;
+
+  reapplyDeal(order);
+  const itemsAfterOffers = toMoney(order.items.reduce((s, i) => s + i.lineSubtotal - (i.lineDiscount || 0), 0));
+  order.deliveryCharge = deliveryChargeFor(itemsAfterOffers, settings);
+  const walletExcess = recomputeOrderTotals(order);
+
+  await reserveStock(take);
+  try {
+    order.itemHistory.push({ at: new Date(), ...actorOf(req), changes, fromTotal, toTotal: order.totalAmount, reason });
+    payments.recomputePayment(order, req, `Products changed: total ₹${fromTotal} → ₹${order.totalAmount}`);
+    await saveOrder(order);
+  } catch (err) {
+    await releaseStock(take);
+    throw err;
+  }
+  await releaseStock(give);
+  await returnWalletExcess(req, order, walletExcess, 'Products changed');
+
+  await auditOrder(req, order, 'ORDER_ITEMS_EDITED', {
+    reason,
+    metadata: { changes, fromTotal, toTotal: order.totalAmount, walletReturned: walletExcess },
+  });
+  return order;
+};
+
+// ─── Admin: place an order for a farmer (phone order) ────────────────────────
+
+/**
+ * Super Admin / Admin places an order on behalf of a farmer who cannot use the app:
+ *   { farmerId, items: [{ productId, quantity }], deliveryAddress?, deal?: { type, value }, note? }
+ * Cash on delivery, no wallet. The admin spoke to the farmer, so it starts APPROVED (in the
+ * delivery pool) without the phone-verification step. The farmer sees it in their app as usual.
+ */
+const adminPlaceOrder = async (req, body = {}) => {
+  requireValidId(body.farmerId);
+  const farmer = await Farmer.findById(body.farmerId);
+  if (!farmer || farmer.status !== 'Active') throw new AppError(404, 'USER_NOT_FOUND');
+  const settings = await getSettings();
+  if (!settings.codEnabled) throw new AppError(400, 'PAYMENT_METHOD_DISABLED');
+
+  const deliveryAddress = cleanText(body.deliveryAddress, 500)
+    || [farmer.addressLine, farmer.village, farmer.district, farmer.state, farmer.pincode].filter(Boolean).join(', ');
+  if (!deliveryAddress) throw new AppError(400, 'ADDRESS_REQUIRED');
+  const note = cleanText(body.note, 500);
+  const deal = body.deal && Number(body.deal.value) > 0 ? body.deal : null;
+  const dealReason = note || 'Discount given on phone order';
+
+  const quote = await priceCart(body.items, { strict: true });
+  const now = new Date();
+  const adminName = req.user.name || req.user.username || '';
+  const order = new Order({
+    orderNumber: await nextNumber('ORD'),
+    farmerId: farmer._id,
+    owner_id: farmer.owner_id,
+    farmerName: farmer.name || farmer.username || '',
+    farmerPhone: farmer.phoneNumber || '',
+    deliveryAddress,
+    items: quote.items.map(({ availableStock, ...line }) => line),
+    mrpTotal: quote.mrpTotal,
+    subtotal: quote.subtotal,
+    discount: quote.discount,
+    deliveryCharge: quote.deliveryCharge,
+    walletUsed: 0,
+    totalAmount: quote.totalAmount,
+    status: 'APPROVED',
+    statusHistory: [
+      { status: 'PENDING_APPROVAL', at: now, ...actorOf(req), note: `Placed by ${adminName} for the farmer (phone order)` },
+      { status: 'APPROVED', at: now, ...actorOf(req), note: 'Approved: placed by admin after talking to the farmer' },
+    ],
+    trackingNote: 'Order accepted. Waiting for a delivery partner.',
+    verificationOutcome: 'CONFIRMED',
+    decisionBy: String(req.user._id),
+    decisionByName: adminName,
+    decisionAt: now,
+    approvedAt: now,
+    placedByAdmin: true,
+    placedById: String(req.user._id),
+    placedByName: adminName,
+    adminNote: note,
+    paymentMethod: 'COD',
+    paymentStatus: 'PENDING',
+    paymentHistory: [],
+    settlementStatus: 'NOT_APPLICABLE',
+  });
+  if (deal) {
+    const scope = writeDeal(order, { bill: deal }, dealReason);
+    recomputeOrderTotals(order);
+    order.dealHistory.push({ at: now, ...actorOf(req), scope, fromDealDiscount: 0, toDealDiscount: order.dealDiscount, fromTotal: quote.totalAmount, toTotal: order.totalAmount, reason: dealReason });
+  }
+  payments.recomputePayment(order, req, 'Cash on delivery (phone order)');
+
+  await reserveStock(quote.items);
+  try {
+    await order.save();
+  } catch (err) {
+    await releaseStock(quote.items);
+    throw err;
+  }
+  await auditOrder(req, order, 'ORDER_PLACED_BY_ADMIN', {
+    toStatus: 'APPROVED',
+    reason: note,
+    metadata: { farmer: order.farmerName, totalAmount: order.totalAmount, dealDiscount: order.dealDiscount || 0, items: order.items.length },
   });
   return order;
 };
@@ -744,7 +985,10 @@ const recordRefund = async (req, id, { refundReference, amount, reason }) => {
 module.exports = {
   STOCK_HELD,
   DEAL_STATUSES,
+  EDIT_STATUSES,
   placeOrder,
+  adminPlaceOrder,
+  editOrderItems,
   setDealDiscount,
   walletForQuote,
   applyWallet,

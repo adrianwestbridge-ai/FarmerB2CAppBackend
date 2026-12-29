@@ -15,6 +15,7 @@ router.get('/:id', c.getOrderById);
 // Farmer
 router.post('/quote', farmerOnly, c.quote);
 router.post('/', farmerOnly, c.createOrder);
+router.post('/admin', requirePermission(P.ORDERS_APPROVE), c.adminPlaceOrder); // phone order for a farmer
 router.patch('/:id/payment-reference', farmerOnly, c.submitPaymentReference);
 router.patch('/:id/cancel', c.cancelOrder); // farmer (own) or admin with ORDERS_APPROVE
 
@@ -23,6 +24,7 @@ router.patch('/:id/verification', requirePermission(P.ORDERS_APPROVE), c.recordV
 router.patch('/:id/approve', requirePermission(P.ORDERS_APPROVE), c.approveOrder);
 router.patch('/:id/reject', requirePermission(P.ORDERS_APPROVE), c.rejectOrder);
 router.patch('/:id/deal-discount', requirePermission(P.ORDERS_APPROVE), c.setDealDiscount);
+router.patch('/:id/items', requirePermission(P.ORDERS_APPROVE), c.editOrderItems);
 
 // Admin — delivery assignment
 router.patch('/:id/assign', requirePermission(P.ORDERS_ASSIGN), c.assignPartner);

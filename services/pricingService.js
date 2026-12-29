@@ -109,6 +109,12 @@ const withPricing = async (products, now = new Date()) => {
   return Array.isArray(products) ? out : out[0];
 };
 
+/** Delivery fee for items worth `itemsTotal` (after offers): free above the settings threshold. */
+const deliveryChargeFor = (itemsTotal, settings) => {
+  const freeAbove = (settings && settings.freeDeliveryAbove) || 0;
+  return freeAbove > 0 && itemsTotal >= freeAbove ? 0 : toMoney((settings && settings.deliveryFee) || 0);
+};
+
 /**
  * Price a cart. `items` = [{ productId, quantity }]. Throws localized errors for unknown,
  * inactive or out-of-stock products when `strict` is true (checkout); in non-strict mode
@@ -212,9 +218,7 @@ const priceCart = async (items, { strict = true, now = new Date() } = {}) => {
   const mrpTotal = toMoney(priced.reduce((s, l) => s + l.lineMrpTotal, 0));
   const itemsTotal = toMoney(subtotal - discount);
   const freeAbove = settings.freeDeliveryAbove || 0;
-  const deliveryCharge = priced.length === 0
-    ? 0
-    : (freeAbove > 0 && itemsTotal >= freeAbove ? 0 : toMoney(settings.deliveryFee || 0));
+  const deliveryCharge = priced.length === 0 ? 0 : deliveryChargeFor(itemsTotal, settings);
 
   return {
     currency: 'INR',
@@ -232,4 +236,4 @@ const priceCart = async (items, { strict = true, now = new Date() } = {}) => {
   };
 };
 
-module.exports = { priceCart, withPricing, productPricing, discountPerUnitFor, activeOffersFor };
+module.exports = { priceCart, deliveryChargeFor, withPricing, productPricing, discountPerUnitFor, activeOffersFor };

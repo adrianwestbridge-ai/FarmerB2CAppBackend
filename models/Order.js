@@ -58,6 +58,17 @@ const dealEventSchema = new mongoose.Schema({
   reason: { type: String, default: '' },
 }, { _id: false });
 
+const itemEventSchema = new mongoose.Schema({
+  at: { type: Date, default: Date.now },
+  byId: { type: String, default: null },
+  byRole: { type: String, default: '' },
+  byName: { type: String, default: '' },
+  changes: { type: [{ _id: false, productId: String, productName: String, fromQty: Number, toQty: Number }], default: [] },
+  fromTotal: { type: Number, default: 0 },
+  toTotal: { type: Number, default: 0 },
+  reason: { type: String, default: '' },
+}, { _id: false });
+
 const historySchema = new mongoose.Schema({
   status: { type: String, required: true },
   at: { type: Date, default: Date.now },
@@ -141,6 +152,13 @@ const orderSchema = new mongoose.Schema({
   dealBillType: { type: String, enum: ['', 'AMOUNT', 'PERCENT'], default: '' },
   dealBillValue: { type: Number, default: 0 },
   dealHistory: { type: [dealEventSchema], default: [] },
+  // Products added / removed / quantity changed by an admin before delivery.
+  itemHistory: { type: [itemEventSchema], default: [] },
+  // Phone order: placed by an admin on behalf of the farmer.
+  placedByAdmin: { type: Boolean, default: false },
+  placedById: { type: String, default: null },
+  placedByName: { type: String, default: '' },
+  adminNote: { type: String, default: '' },
   deliveryCharge: { type: Number, default: 0 },
   // Wallet money (refer & earn) the farmer used on this order; returned to the wallet if the order ends without delivery.
   walletUsed: { type: Number, default: 0, min: 0 },
